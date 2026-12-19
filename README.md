@@ -2,6 +2,8 @@
 
 # Mega Man: Battle & Chase Remaster
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 A native Windows version of the 1997 PlayStation racer, with HD textures, modern lighting and a big debug menu.
 **Made possible by MrBrentSke.**
 
@@ -22,10 +24,23 @@ A native Windows version of the 1997 PlayStation racer, with HD textures, modern
 
 1. Download the zip from [Releases](../../releases) and unzip it to a normal folder, such as `C:\Games`.
 2. Start `battlechase.exe`. If Windows shows a blue warning, click **More info** and then **Run anyway**. The program has no paid certificate.
-3. Select your own disc (the `.cue` file) and press **PLAY**.
+3. Select your own disc (the `.cue` or `.chd` file) and press **PLAY**.
 4. On the first start, choose **Make HD textures**. This takes about 15 minutes and 600 MB, and only happens once.
 
-**You need:** Windows 10 or 11 (64-bit), a graphics card with OpenGL 3.3, and your own `.cue` + `.bin` of SLES-00766. You do not need a PlayStation BIOS.
+**You need:** Windows 10 or 11 (64-bit), a graphics card with OpenGL 3.3, and your own copy of SLES-00766 as `.cue` + `.bin` or `.chd`. You do not need a PlayStation BIOS.
+
+**With RecompLauncher:** pick your disc once. The launcher makes the HD textures and starts the game for you.
+
+Saves, settings and HD textures stay in the game's own folder.
+
+<details><summary>Start options for launchers and scripts</summary>
+
+| Option | What it does |
+|---|---|
+| `--no-launcher --disc <path>` | Start the game straight away with this disc |
+| `--prepare --game=<path>` | Make the HD textures without a window, with `progress` lines |
+
+</details>
 
 ## Keys
 

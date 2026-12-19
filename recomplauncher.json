@@ -1,0 +1,217 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Battle & Chase Remaster",
+  "repo": "MrBrentSke/BattleChaseRemaster",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your disc of the European release, SLES-00766: the .cue file with its .bin beside it, or a .chd.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "cue",
+            "chd",
+            "bin",
+            "iso",
+            "img"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SLES-00766"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "battlechase.exe"
+    ],
+    "args": [
+      "--no-launcher",
+      "--disc",
+      "{input:game}"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "battlechase.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "HD textures, 3D models and sounds from your disc (about 15 minutes, once)",
+    "done": [
+      "{install}/studio/setup.ok"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "toml",
+      "file": [
+        {
+          "path": "{install}/settings.toml"
+        }
+      ],
+      "game_path": "disc/path"
+    },
+    {
+      "id": "menu",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{install}/debug_menu.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window",
+      "group": "Picture",
+      "help": "Fullscreen fills your screen. You can also press Alt + Enter in the game.",
+      "choices": [
+        { "label": "Windowed", "set": { "video/fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "video/fullscreen": "1" } },
+        { "label": "Exclusive", "set": { "video/fullscreen": "2" } }
+      ],
+      "defaults": {
+        "video/fullscreen": "0"
+      }
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Picture",
+      "help": "What the game draws at, compared to the PlayStation. Lower it if the game is slow.",
+      "choices": [
+        { "label": "1x", "set": { "video/internal_resolution": "\"1x\"" } },
+        { "label": "2x", "set": { "video/internal_resolution": "\"2x\"" } },
+        { "label": "3x", "set": { "video/internal_resolution": "\"3x\"" } },
+        { "label": "4x", "set": { "video/internal_resolution": "\"4x\"" } },
+        { "label": "6x", "set": { "video/internal_resolution": "\"6x\"" } },
+        { "label": "8x", "set": { "video/internal_resolution": "\"8x\"" } }
+      ],
+      "defaults": {
+        "video/internal_resolution": "\"4x\""
+      }
+    },
+    {
+      "id": "auto_resolution",
+      "label": "Automatic Resolution",
+      "group": "Picture",
+      "help": "Lowers the resolution by itself when the game gets slow.",
+      "choices": [
+        { "label": "Off", "set": { "video/dynamic_resolution": "false" } },
+        { "label": "On", "set": { "video/dynamic_resolution": "true" } }
+      ],
+      "defaults": {
+        "video/dynamic_resolution": "false"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "group": "Picture",
+      "help": "Stops the picture from tearing.",
+      "choices": [
+        { "label": "On", "set": { "video/vsync": "\"on\"" } },
+        { "label": "Off", "set": { "video/vsync": "\"off\"" } }
+      ],
+      "defaults": {
+        "video/vsync": "\"on\""
+      }
+    },
+    {
+      "id": "hd_textures",
+      "label": "HD Textures",
+      "group": "Picture",
+      "in": "menu",
+      "help": "The HD textures made from your disc, or the original ones.",
+      "choices": [
+        { "label": "On", "set": { "hd": "1" } },
+        { "label": "Off", "set": { "hd": "0" } }
+      ],
+      "defaults": {
+        "hd": "1"
+      }
+    },
+    {
+      "id": "texture_filter",
+      "label": "Texture Filter",
+      "group": "Picture",
+      "help": "How textures without an HD version are smoothed.",
+      "choices": [
+        { "label": "Smooth", "set": { "video/texture_filtering": "\"xbr\"" } },
+        { "label": "Soft", "set": { "video/texture_filtering": "\"bilinear\"" } },
+        { "label": "Original", "set": { "video/texture_filtering": "\"nearest\"" } }
+      ],
+      "defaults": {
+        "video/texture_filtering": "\"xbr\""
+      }
+    }
+  ],
+  "saves": [
+    "{install}/saves/card1.mcd",
+    "{install}/saves/card2.mcd",
+    "{install}/saves/openbios",
+    "{install}/settings.toml",
+    "{install}/debug_menu.ini",
+    "{install}/keybinds.ini",
+    "{install}/input.ini"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{install}"
+      }
+    ],
+    "photos": [
+      {
+        "path": "{install}/fotos"
+      }
+    ],
+    "export": [
+      {
+        "path": "{install}/export"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "photos",
+      "label": "Open Photos",
+      "help": "The pictures you took with the P key.",
+      "open": "photos"
+    },
+    {
+      "id": "export",
+      "label": "Open Exports",
+      "help": "Textures, 3D models and sounds you saved from Cool Stuff.",
+      "open": "export"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "opengl": "3.3"
+      }
+    },
+    "minimum": {
+      "os": "Windows 10 or 11 (64-bit)",
+      "gpu": "A graphics card with OpenGL 3.3",
+      "storage": "About 600 MB"
+    }
+  },
+  "looks": {
+    "graphics": "opengl"
+  }
+}
