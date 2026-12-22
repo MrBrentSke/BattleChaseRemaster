@@ -14,6 +14,9 @@ A native Windows version of the 1997 PlayStation racer, with HD textures, modern
 
 - HD textures, made on your own PC from your own disc
 - 16:9 widescreen, higher resolution and steady 3D without the PS1 wobble
+- Choose your look on the first start: the full remaster or the original PlayStation picture
+- Up to 50 frames per second at the original game speed, with a far view distance
+- Anti-aliasing made for this game, so edges stay smooth at lower resolutions too
 - PBR lighting, reflections, bloom, contact shadows and fog
 - Debug menu with cheats, freecam, no-clip, save slots and game speed
 - Fun mode: Big Head, Big Tire, Dance Mode and giant or tiny cars
@@ -25,7 +28,8 @@ A native Windows version of the 1997 PlayStation racer, with HD textures, modern
 1. Download the zip from [Releases](../../releases) and unzip it to a normal folder, such as `C:\Games`.
 2. Start `battlechase.exe`. If Windows shows a blue warning, click **More info** and then **Run anyway**. The program has no paid certificate.
 3. Select your own disc (the `.cue` or `.chd` file) and press **PLAY**.
-4. On the first start, choose **Make HD textures**. This takes about 15 minutes and 600 MB, and only happens once.
+4. On the first start, choose your look: **Remaster** or **PlayStation**.
+5. With Remaster, choose **Make HD textures**. This takes about 15 minutes and 600 MB, and only happens once.
 
 **You need:** Windows 10 or 11 (64-bit), a graphics card with OpenGL 3.3, and your own copy of SLES-00766 as `.cue` + `.bin` or `.chd`. You do not need a PlayStation BIOS.
 
