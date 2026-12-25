@@ -75,3 +75,7 @@ Saves, settings and HD textures stay in the game's own folder.
 
 PSXRecomp is licensed under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
 This project is free and may not be sold. All licenses are in the `licenses` folder of the download.
+
+## 🎬 Watch the trailer
+
+[![Battle & Chase Remaster trailer](https://img.youtube.com/vi/wkKgRYpiJh4/hqdefault.jpg)](https://youtu.be/wkKgRYpiJh4)
