@@ -65,6 +65,16 @@ Saves, settings and HD textures stay in the game's own folder.
 - **Wrong disc:** only the European version works. The American and Japanese versions do not.
 - **Something else:** open an [issue](../../issues) and say what you did and which graphics card you have. Never post game files.
 
+## Source code
+
+All the code of this remaster is in this repository:
+
+- `src/`: the remaster itself
+- `engine/` and `ui/`: the files we changed in PSXRecomp and recomp-ui
+- [How to build it yourself](docs/BUILDING.md)
+
+There are no game files in here. The game's own code is made on your PC, from your own disc.
+
 ## Credits
 
 - Remaster: **MrBrentSke**
@@ -74,7 +84,7 @@ Saves, settings and HD textures stay in the game's own folder.
 - The original game, its characters and its name belong to Capcom
 
 PSXRecomp is licensed under [PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0).
-This project is free and may not be sold. All licenses are in the `licenses` folder of the download.
+This remaster uses the same license: it is free and may not be sold. See [NOTICE.md](NOTICE.md) and the `licenses` folder of the download.
 
 ## 🎬 Watch the trailer
 

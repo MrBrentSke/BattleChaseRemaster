@@ -1,0 +1,54 @@
+# Autofilled by tools/new_project_layout/probe_disc.py from your legal dump.
+# Review before shipping. Runtime quirks / overlay seeds still need hand work.
+
+[game]
+name = "battlechase"
+id = "SLES-00766"
+players = 2
+exe = "disc/SLES_007.66"
+disc = "disc/battlechase.cue"
+load_address = "0x80010000"
+entry_pc = "0x80011A34"
+text_size = "0x0002A000"
+stack_base = "0x801FFFF0"
+
+# Digests are for data Track 01 (first BINARY FILE / TRACK 01).
+[prepare_disc]
+out_dir = "disc"
+bin_name = "Mega Man - Battle & Chase (Europe).bin"
+cue_name = "battlechase.cue"
+boot_exe = "SLES_007.66"
+known_sizes = [339243072]
+known_md5 = [
+  "e15773bd163762d727a19ea615208993",
+]
+known_sha1 = [
+  "e5b2d0b8459c637eb16b0595ce6d7a95883d13b2",
+]
+known_crc32 = [
+  "40b21cd3",
+]
+
+[recompiler]
+seeds = "seeds/ghidra_funcs.txt"
+out_dir = "build/generated/game"
+strict = true
+
+[runtime]
+window_title = "battlechase Recompiled"
+memcard_dir = "saves"
+overlay_cache = true
+
+[video]
+renderer = "opengl"
+aspect_ratio = "4:3"
+
+[controller]
+default_mode = "digital"
+
+# Online mount gate: digests + track count + optional TOC fingerprint
+# (see docs/NETPLAY.md).
+[netplay]
+require_cue = true
+required_tracks = 1
+required_disc_fp = "a017aa8852c374b9065b206c6108cdf9c79c937baa9f4dd8118f6451936a7011"

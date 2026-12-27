@@ -1,0 +1,4 @@
+[title]
+[build]
+hook_sources = ["src/debug_menu.cpp"]
+pgxp = true

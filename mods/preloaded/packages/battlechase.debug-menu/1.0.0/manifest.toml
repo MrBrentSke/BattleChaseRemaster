@@ -1,0 +1,31 @@
+format_version = 5
+id = "battlechase.debug-menu"
+version = "1.0.0"
+name = "Debug menu"
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "SLES-00766"
+
+[[feature]]
+id = "menu"
+name = "Debug menu"
+description = "Press M in the game for the debug menu. All cheats are off at startup."
+group = "Debug"
+default_enabled = true
+
+[[plugin]]
+feature = "menu"
+id = "battlechase.debug-menu"
+
+[[feature]]
+id = "widescreen"
+name = "Widescreen 16:9"
+description = "Shows more of the track left and right during races. Movies stay 4:3."
+group = "Image"
+default_enabled = true
+
+[[plugin]]
+feature = "widescreen"
+id = "battlechase.widescreen"

@@ -1,0 +1,2597 @@
+diff --git a/runtime/include/gl_pbr.h b/runtime/include/gl_pbr.h
+new file mode 100644
+index 00000000..94bc36b3
+--- /dev/null
++++ b/runtime/include/gl_pbr.h
+@@ -0,0 +1,33 @@
++/* gl_pbr.h -- physically based lighting of PGXP-proven 3D triangles in the
++ * OpenGL renderer. Off by default; 2D, the HUD and menus are never lit. */
++#ifndef PSX_GL_PBR_H
++#define PSX_GL_PBR_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef struct GlPbr {
++    float on, emissive, rim, relief;        /* u_pb0 */
++    float gloss, sun, ambient, reflect;     /* u_pb1 */
++    float light[3], up[3];                  /* view space, unit length */
++    float sun_color[3], sky[3], horizon[3], ground[3];   /* linear */
++} GlPbr;
++/* Any thread, any time (once per frame is normal); the next batch uses it. */
++void gl_renderer_set_pbr(const GlPbr *p);
++/* 3D triangles as lines: 0 off, 1 lines on a dark body, 2 lines over the picture. */
++void gl_renderer_set_wireframe(int mode);
++int  gl_renderer_pbr_stats(uint64_t *lit_triangles, uint64_t *materials, int *files);
++
++/* Material maps of one replacement image, at half its size: `nrm` = tangent
++ * normal xy, roughness, metallic; `emi` = linear emissive rgb, occlusion.
++ * <name>_normal, _metallic, _roughness and _emissive (.png, .webp, .jpg) next
++ * to the image win; what is missing is derived from the picture. `path` may be
++ * NULL. Both buffers hold w2*h2*4 bytes with w2 = max(1,w/2). Returns the
++ * number of map files used. */
++int hd_material_build(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h,
++                      uint32_t stride, int kart, uint8_t *nrm, uint8_t *emi);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/runtime/include/gpu_hd_textures.h b/runtime/include/gpu_hd_textures.h
+index eb2f0c17..a5ed2781 100644
+--- a/runtime/include/gpu_hd_textures.h
++++ b/runtime/include/gpu_hd_textures.h
+@@ -87,6 +87,9 @@ typedef struct GpuHdTextureImage {
+      * 4: composed cutout/STP/opaque classes (alpha 0/128/255). */
+     int alpha_mode;
+     void* lease;
++    /* The replacement file when one file covers the draw, else NULL. Lives as
++     * long as the session: material maps are looked up next to it. */
++    const char* path;
+ } GpuHdTextureImage;
+ 
+ /* Inclusive page-UV bounds, before native raster writes the destination.
+diff --git a/runtime/include/pbr_glsl.h b/runtime/include/pbr_glsl.h
+new file mode 100644
+index 00000000..e089b1ab
+--- /dev/null
++++ b/runtime/include/pbr_glsl.h
+@@ -0,0 +1,59 @@
++/* pbr_glsl.h -- one physically based light model, shared by the game renderer
++ * (gpu_gl_renderer.c) and the studio viewer of the debug menu. GLSL 330.
++ *
++ * All directions are in view space: x right, y DOWN, z away from the eye (the
++ * GTE's own axes). Colours enter and leave in display gamma. */
++#ifndef PSX_PBR_GLSL_H
++#define PSX_PBR_GLSL_H
++
++/* A bright value is stored in an 8 bit target with a soft shoulder: below 0.75
++ * nothing changes, above it 0.75..1 carries 0.75..about 8. pbr_dec is the exact
++ * inverse; the bloom chain (shaders/aaa.pfx) uses the same two constants. */
++#define PBR_GLSL_RANGE \
++    "vec3 pbr_enc(vec3 x){ vec3 d=max(x-0.75,0.0); return min(x,vec3(0.75))+0.25*d/(d+0.6); }\n" \
++    "vec3 pbr_dec(vec3 y){ vec3 t=clamp((y-0.75)*4.0,0.0,0.92); return min(y,vec3(0.75))+0.6*t/(1.0-t); }\n"
++
++#define PBR_GLSL \
++    PBR_GLSL_RANGE \
++    "uniform vec4 u_pb0;     /* on, emissive intensity, rim light, relief */\n" \
++    "uniform vec4 u_pb1;     /* gloss, sun, ambient, reflections */\n" \
++    "uniform vec3 u_pbL;     /* towards the sun */\n" \
++    "uniform vec3 u_pbU;     /* up */\n" \
++    "uniform vec3 u_pbSun; uniform vec3 u_pbSky; uniform vec3 u_pbHor; uniform vec3 u_pbGnd;\n" \
++    "vec3 pbr_env(vec3 d, float rough){\n" \
++    "  float t=dot(d,u_pbU), w=mix(0.06,0.75,rough);\n" \
++    "  vec3 sky=mix(u_pbHor,u_pbSky,smoothstep(0.0,0.55+0.4*rough,t));\n" \
++    "  return mix(u_pbGnd,sky,smoothstep(-w,w,t));\n" \
++    "}\n" \
++    "/* base: texture colour. m: normal.xy, roughness, metallic. e: emissive, occlusion.\n" \
++    " * N, T: interpolated normal and tangent, sgn: handedness, ray: eye to surface. */\n" \
++    "vec3 pbr_shade(vec3 base, vec4 m, vec4 e, vec3 N, vec3 T, float sgn, vec3 ray, float kart){\n" \
++    "  vec3 V=-normalize(ray); N=normalize(N);\n" \
++    "  if(dot(N,V)<0.0) N=normalize(N-1.02*dot(N,V)*V);\n" \
++    "  T=T-N*dot(N,T); float tl=length(T);\n" \
++    "  vec2 b=(m.xy*2.0-1.0)*u_pb0.w;\n" \
++    "  vec3 n=N;\n" \
++    "  if(tl>1e-4){ T/=tl; vec3 B=cross(N,T)*sgn; n=normalize(N+T*b.x+B*b.y); }\n" \
++    "  float rough=clamp(m.z*(1.0-0.75*u_pb1.x),0.08,1.0), metal=m.w;\n" \
++    "  vec3 alb=pow(max(base,vec3(0.0)),vec3(2.2));\n" \
++    "  vec3 H=normalize(V+u_pbL+n*1e-3);\n" \
++    "  float nl=max(dot(n,u_pbL),0.0), nv=max(dot(n,V),0.04), nh=max(dot(n,H),0.0), vh=max(dot(V,H),0.0);\n" \
++    "  vec3 F0=mix(vec3(0.04),alb,metal);\n" \
++    "  float a=rough*rough, a2=a*a, dd=nh*nh*(a2-1.0)+1.0;\n" \
++    "  float D=a2/(3.14159*dd*dd+1e-5);\n" \
++    "  float k=(rough+1.0)*(rough+1.0)*0.125;\n" \
++    "  float G=(nl/(nl*(1.0-k)+k))*(nv/(nv*(1.0-k)+k));\n" \
++    "  vec3 F=F0+(1.0-F0)*pow(1.0-vh,5.0);\n" \
++    "  vec3 sun=u_pbSun*u_pb1.y;\n" \
++    "  vec3 spec=min(D*G*F/(4.0*nv*max(nl,0.04)),vec3(6.0))*nl*mix(0.45,1.3,metal)*sun;\n" \
++    "  vec3 hemi=mix(u_pbGnd,u_pbSky,dot(n,u_pbU)*0.5+0.5)*u_pb1.z*e.a;\n" \
++    "  vec3 diff=alb*(1.0-metal)*(1.0-F)*(nl*sun+hemi);\n" \
++    "  vec4 r=rough*vec4(-1.0,-0.0275,-0.572,0.022)+vec4(1.0,0.0425,1.04,-0.04);\n" \
++    "  float a4=min(r.x*r.x,exp2(-9.28*nv))*r.x+r.y; vec2 ab=vec2(-1.04,1.04)*a4+r.zw;\n" \
++    "  vec3 ibl=pbr_env(reflect(-V,n),rough)*(F0*ab.x+ab.y*mix(0.45,1.0,metal))*mix(0.26,1.0,metal)*u_pb1.w*e.a;\n" \
++    "  float edge=pow(1.0-max(dot(N,V),0.0),3.0);\n" \
++    "  vec3 rim=(u_pbSky*0.6+sun*0.4)*edge*u_pb0.z*kart*(0.35+0.65*max(dot(N,u_pbU),0.0));\n" \
++    "  vec3 c=diff+spec+ibl+rim+e.rgb*u_pb0.y;\n" \
++    "  return pow(max(c,vec3(0.0)),vec3(1.0/2.2));\n" \
++    "}\n"
++#endif
+diff --git a/runtime/include/postfx_chain.h b/runtime/include/postfx_chain.h
+index 0c87a321..5c311548 100644
+--- a/runtime/include/postfx_chain.h
++++ b/runtime/include/postfx_chain.h
+@@ -40,7 +40,7 @@
+ extern "C" {
+ #endif
+ 
+-enum { PFX_MAX_PASSES = 16, PFX_MAX_INPUTS = 4, PFX_MAX_UNIFORMS = 8, PFX_NAME = 32 };
++enum { PFX_MAX_PASSES = 16, PFX_MAX_INPUTS = 6, PFX_MAX_UNIFORMS = 8, PFX_NAME = 32 };
+ /* Input sources; a value >= 0 is an earlier pass's index. */
+ enum { PFX_IN_SOURCE = -1, PFX_IN_MASK = -2, PFX_IN_SOURCE_DOWN = -3, PFX_IN_DEPTH = -4,
+        PFX_IN_HISTORY = -5 };
+diff --git a/runtime/src/duckstation_texture_pack.cpp b/runtime/src/duckstation_texture_pack.cpp
+index 246f9ede..e041583f 100644
+--- a/runtime/src/duckstation_texture_pack.cpp
++++ b/runtime/src/duckstation_texture_pack.cpp
+@@ -356,7 +356,13 @@ struct DuckTexturePack {
+     Rect copy_destination{};
+     bool copy_pending = false;
+     std::vector<RectHash> rect_cache;
+-    std::vector<MatchCache> match_cache;
++    /* Keyed by the packed query: a 3D scene asks for thousands of rectangles a
++     * frame, far more than a linear 256-entry list can hold. */
++    std::unordered_map<uint64_t, MatchCache> match_cache;
++    /* 64x32-word cells any residency, hash or match depends on (conservative).
++     * Native draws into the frame buffer miss all of them and leave at once. */
++    std::array<uint16_t, 16> watch{};
++    bool watch_dirty = true;
+     std::shared_ptr<DumpHistory> dump_history = std::make_shared<DumpHistory>();
+     DuckTextureConfig config{0,0,0,16,16,128,128,0,0,0,1,0,1,0,0};
+     size_t snapshot_bytes = 0, palette_records = 0;
+@@ -403,7 +409,7 @@ uint64_t cached_hash(DuckTexturePack& p, const HdTextureDrawQuery& q, Rect r) {
+     const uint64_t value = duck_texture_hash_rect(q.vram, q.vram_word_count, r.x, r.y, r.w, r.h);
+     if (p.rect_cache_limit) {
+         if (p.rect_cache.size() >= p.rect_cache_limit) p.rect_cache.erase(p.rect_cache.begin());
+-        p.rect_cache.push_back({r, value, q.vram});
++        p.rect_cache.push_back({r, value, q.vram}); p.watch_dirty = true;
+     }
+     return value;
+ }
+@@ -823,6 +829,27 @@ void duck_texture_pack_get_info(const DuckTexturePack* p, DuckTexturePackInfo* o
+ void duck_texture_pack_get_config(const DuckTexturePack* p, DuckTextureConfig* out) { if (out) *out = p ? p->config : DuckTextureConfig{}; }
+ int duck_texture_pack_linear_filter(const DuckTexturePack* p) { return p && p->config.replacement_scale_linear_filter; }
+ uint64_t duck_texture_pack_revision(const DuckTexturePack* p) { return p ? p->revision : 0; }
++static void watch_add(DuckTexturePack& p, const Rect& r) {
++    if (!r.w || !r.h || r.x >= 1024 || r.y >= 512) return;
++    const unsigned x1 = std::min(1023u, unsigned(r.x + r.w - 1)) / 64, y1 = std::min(511u, unsigned(r.y + r.h - 1)) / 32;
++    for (unsigned y = r.y / 32; y <= y1; ++y)
++        for (unsigned x = r.x / 64; x <= x1; ++x) p.watch[y] |= uint16_t(1u << x);
++}
++static void watch_query(DuckTexturePack& p, const HdTextureDrawQuery& q) {
++    watch_add(p, {q.page_x, q.page_y, 256 / expansion(q.depth), 256});
++    if (q.depth < 2) watch_add(p, {q.clut_x, q.clut_y, std::min(q.depth == 0 ? 16u : 256u, 1024u - q.clut_x), 1});
++}
++static void watch_rebuild(DuckTexturePack& p) {
++    p.watch.fill(0); p.watch_dirty = false;
++    for (const auto& u : p.uploads) watch_add(p, u.active);
++    for (const auto& v : p.rect_cache) watch_add(p, v.rect);
++    for (const auto& c : p.match_cache) watch_query(p, c.second.query);
++}
++static uint64_t match_key(const HdTextureDrawQuery& q, bool st) {
++    return uint64_t(q.page_x / 64u & 15u) | uint64_t(q.page_y / 256u & 1u) << 4 | uint64_t(q.depth & 3u) << 5 |
++        uint64_t(st) << 7 | uint64_t(q.u_first) << 8 | uint64_t(q.v_first) << 16 | uint64_t(q.u_last) << 24 |
++        uint64_t(q.v_last) << 32 | uint64_t(q.clut_x & 1023u) << 40 | uint64_t(q.clut_y & 511u) << 50;
++}
+ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
+     if (!p || !w || !h) return;
+     if (w > 1024 || h > 512) { duck_texture_pack_reset_tracking(p); return; }
+@@ -838,6 +865,15 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
+         for (const auto& r : regions) if (r.w && r.h && intersects(x,r)) return true;
+         return false;
+     };
++    if (p->watch_dirty) watch_rebuild(*p);
++    if (p->pages.empty()) {
++        bool touched = false;
++        for (const auto& r : regions) if (r.w && r.h) {
++            const unsigned mask = ((2u << ((r.x + r.w - 1) / 64)) - 1u) & ~((1u << (r.x / 64)) - 1u);
++            for (unsigned y = r.y / 32; y <= (r.y + r.h - 1) / 32 && !touched; ++y) touched = (p->watch[y] & mask) != 0;
++        }
++        if (!touched) return;
++    }
+     bool hit = false;
+     for (const auto& upload : p->uploads) if (touches(upload.active)) { hit = true; break; }
+     if (!hit) for (const auto& page : p->pages) {
+@@ -848,11 +884,12 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
+     }
+     if (!hit) for (const auto& v : p->rect_cache) if (touches(v.rect)) { hit = true; break; }
+     if (!hit) for (const auto& c : p->match_cache) {
+-        const auto& q = c.query;
++        const auto& q = c.second.query;
+         const Rect page{q.page_x,q.page_y,256 / expansion(q.depth),256};
+         const Rect clut{q.clut_x,q.clut_y,std::min(q.depth == 0 ? 16u : 256u,1024u-q.clut_x),1};
+         if (touches(page) || (q.depth < 2 && touches(clut))) { hit = true; break; }
+     }
++    p->watch_dirty = true;   /* rebuilt without what is gone by the next write */
+     if (!hit) return;
+     ++p->revision;
+     bool released = false;   /* a residency record dropped or split */
+@@ -891,12 +928,12 @@ void duck_texture_pack_invalidate(DuckTexturePack* p, uint16_t x, uint16_t y, ui
+         }),p->pages.end());
+         released = released || p->pages.size() != pages_before;
+         p->rect_cache.erase(std::remove_if(p->rect_cache.begin(), p->rect_cache.end(), [&](const RectHash& v){ return intersects(v.rect,r); }), p->rect_cache.end());
+-        p->match_cache.erase(std::remove_if(p->match_cache.begin(), p->match_cache.end(), [&](const MatchCache& c) {
+-            const auto& q = c.query;
++        std::erase_if(p->match_cache, [&](const auto& c) {
++            const auto& q = c.second.query;
+             const Rect page{q.page_x,q.page_y,256 / expansion(q.depth),256};
+             const Rect clut{q.clut_x,q.clut_y,std::min(q.depth == 0 ? 16u : 256u,1024u-q.clut_x),1};
+             return intersects(page,r) || (q.depth < 2 && intersects(clut,r));
+-        }), p->match_cache.end());
++        });
+     }
+     /* Only a dropped record can leave a source unreferenced. */
+     if (released) retire_unused(*p);
+@@ -940,7 +977,7 @@ int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckText
+         if (destination->root == source->root) destination->dump_history = source->dump_history;
+         destination->copy_updates.clear(); destination->copy_pending = false;
+         destination->rect_cache.clear();
+-        destination->match_cache.clear();
++        destination->match_cache.clear(); destination->watch_dirty = true;
+         ++destination->revision;
+         return 1;
+     } catch (...) { return 0; }
+@@ -961,13 +998,13 @@ int duck_texture_pack_track_upload(DuckTexturePack* p, uint16_t x, uint16_t y, u
+                 p->uploads.pop_back(); retire_unused(*p);
+                 auto merged = capture_source(*p,combined,vram,DUCK_TEXTURE_UPLOAD);
+                 if (!merged) return 0;
+-                p->uploads.push_back({merged,combined,0}); p->match_cache.clear(); return 1;
++                p->uploads.push_back({merged,combined,0}); p->match_cache.clear(); p->watch_dirty = true; return 1;
+             }
+         }
+         auto captured = capture_source(*p,written,vram,DUCK_TEXTURE_UPLOAD);
+         if (!captured) return 0;
+         p->uploads.push_back({captured,written,0});
+-        p->match_cache.clear(); return 1;
++        p->match_cache.clear(); p->watch_dirty = true; return 1;
+     } catch (...) { return 0; }
+ }
+ int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, uint16_t dx, uint16_t dy,
+@@ -1001,7 +1038,7 @@ int duck_texture_pack_end_copy(DuckTexturePack* p, const uint16_t* vram, size_t
+             if (!replacement) { p->copy_updates.clear(); return 0; }
+             p->uploads.push_back({replacement,update.active,update.splits});
+         }
+-        p->copy_updates.clear(); p->match_cache.clear(); ++p->revision;
++        p->copy_updates.clear(); p->match_cache.clear(); p->watch_dirty = true; ++p->revision;
+         return 1;
+     } catch (...) { p->copy_updates.clear(); return 0; }
+ }
+@@ -1030,8 +1067,9 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery*
+     if (!p || !q || !out_count || (!output && capacity)) return HD_TEXTURE_LOOKUP_ERROR;
+     Rect wanted{}; if (!query_rect(q, wanted)) return HD_TEXTURE_LOOKUP_NONE;
+     try {
+-        for (const auto& c : p->match_cache) {
+-            const auto& a = c.query;
++        const uint64_t cache_key = match_key(*q, st != 0);
++        if (const auto cached = p->match_cache.find(cache_key); cached != p->match_cache.end()) {
++            const auto& c = cached->second; const auto& a = c.query;
+             if (c.st == (st != 0) && a.vram == q->vram && a.page_x == q->page_x && a.page_y == q->page_y &&
+                 a.depth == q->depth && a.clut_x == q->clut_x && a.clut_y == q->clut_y &&
+                 a.u_first == q->u_first && a.u_last == q->u_last && a.v_first == q->v_first && a.v_last == q->v_last) {
+@@ -1121,8 +1159,9 @@ int duck_texture_pack_match_parts(DuckTexturePack* p, const HdTextureDrawQuery*
+             if (a.clip_v != b.clip_v) return a.clip_v < b.clip_v;
+             return a.clip_u < b.clip_u;
+         });
+-        if (p->match_cache.size() >= 256) p->match_cache.erase(p->match_cache.begin());
+-        p->match_cache.push_back({*q,st != 0,status,parts});
++        if (p->match_cache.size() >= 16384) p->match_cache.clear();
++        p->match_cache.insert_or_assign(cache_key, MatchCache{*q,st != 0,status,parts});
++        watch_query(*p, *q);
+         if (parts.size() > capacity) return HD_TEXTURE_LOOKUP_ERROR;
+         std::copy(parts.begin(),parts.end(),output); *out_count = parts.size();
+         return status;
+diff --git a/runtime/src/frame_pacing.c b/runtime/src/frame_pacing.c
+index a8b50ba1..7feb98ee 100644
+--- a/runtime/src/frame_pacing.c
++++ b/runtime/src/frame_pacing.c
+@@ -187,6 +187,11 @@ void frame_pacer_nudge(FramePacer *p, int64_t ns) {
+     p->next_deadline = (uint64_t)((int64_t)p->next_deadline + (int64_t)ticks);
+ }
+ 
++/* For the mod: when the next host picture is due (performance counter ticks)
++ * and how long this thread slept so far. A picture that would come too late
++ * can then be left out instead of slowing the game down. */
++uint64_t g_psx_mod_pace_next = 0, g_psx_mod_pace_period = 0, g_psx_mod_pace_slept = 0;
++
+ void frame_pacer_wait(FramePacer *p, double period_ms) {
+     uint64_t freq = SDL_GetPerformanceFrequency();
+     uint64_t period = (uint64_t)((double)freq * (period_ms / 1000.0));
+@@ -197,6 +202,9 @@ void frame_pacer_wait(FramePacer *p, double period_ms) {
+ #endif
+     const uint64_t deadline = retro_catchup_frame_deadline(p, now, period,
+         FRAME_PACER_CATCHUP_MAX_PERIODS);
++    g_psx_mod_pace_next = p->next_deadline;
++    g_psx_mod_pace_period = period;
++    if (deadline > now) g_psx_mod_pace_slept += deadline - now;
+     if (!deadline) {
+ #ifndef PSX_NO_DEBUG_TOOLS
+         if (prior && now >= prior) {
+diff --git a/runtime/src/gl_pbr.inc b/runtime/src/gl_pbr.inc
+new file mode 100644
+index 00000000..25661e4f
+--- /dev/null
++++ b/runtime/src/gl_pbr.inc
+@@ -0,0 +1,224 @@
++/* gl_pbr.inc -- physically based lighting for PGXP-proven 3D triangles
++ * (gl_pbr.h). Included by gpu_gl_renderer.c after the textured batch.
++ *
++ * PS1 polygons carry no normals. For every 3D triangle the view-space corners
++ * are rebuilt from the precise screen position and depth, which gives the face
++ * normal and, with the texture coordinates, the tangent. When the batch is
++ * drawn, corners that meet at the same point share a smooth normal unless the
++ * faces make a sharp edge. The shader builds the TBN matrix from the two.
++ *
++ * Vertex layout behind the 27 older floats (TEXV):
++ *   27,28 normal (octahedral)   29,30 eye ray x/z, y/z
++ *   31,32 tangent (octahedral)  33 handedness   34 code: 1 lit, +2 kart */
++#define PBR_AT 27
++typedef struct { float x, y, z, n[3]; int next; } PbrCorner;
++static PbrCorner s_pbr_c[TEXBATCH_MAXV];
++static int       s_pbr_head[4096];
++static int       s_pbr_any = 0;          /* the open batch holds lit triangles */
++static int       s_pbr_on = 0;           /* read while appending */
++static GlPbr     s_pbr_in;               /* written by the setter */
++static SDL_SpinLock s_pbr_lock = 0;
++static uint32_t  s_pbr_seq = 0, s_pbr_seen = 0;
++static float     s_pbr_cx = 160.0f, s_pbr_cy = 120.0f, s_pbr_ih = 1.0f / 256.0f;
++static GLint     s_uPb[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
++static GLuint    s_mat_none = 0;         /* plain material for slots without maps */
++static uint64_t  s_pbr_tris = 0, s_pbr_mats = 0;
++static int       s_pbr_files = 0;
++
++static void pgxp_render_wanted_update(void);
++void gl_renderer_set_pbr(const GlPbr *p) {
++    const int was = __atomic_load_n(&s_pbr_on, __ATOMIC_RELAXED);
++    const int on = p && p->on > 0.0f;
++    SDL_LockSpinlock(&s_pbr_lock);
++    if (p) s_pbr_in = *p; else s_pbr_in.on = 0.0f;
++    s_pbr_seq++;
++    SDL_UnlockSpinlock(&s_pbr_lock);
++    if (on == was) return;
++    __atomic_store_n(&s_pbr_on, on, __ATOMIC_RELEASE);
++    pgxp_render_wanted_update();
++    gte_postfx_projection_enable(on || postfx_active());
++}
++int gl_renderer_pbr_stats(uint64_t *tris, uint64_t *mats, int *files) {
++    if (tris) *tris = s_pbr_tris;
++    if (mats) *mats = s_pbr_mats;
++    if (files) *files = s_pbr_files;
++    return s_pbr_on;
++}
++static int   s_wire_mode = 0;             /* any thread */
++static int   s_wire_seen = -1, s_wire_scale = -1;
++static GLint s_uWire[2] = {-1, -1};
++static void pbr_lookup_uniforms(void) {
++    static const char *const n[8] = {"u_pb0","u_pb1","u_pbL","u_pbU","u_pbSun","u_pbSky","u_pbHor","u_pbGnd"};
++    for (int i = 0; i < 8; i++) s_uPb[i] = p_glGetUniformLocation(s_tex_prog, n[i]);
++    s_pbr_seen = s_pbr_seq - 1u;
++    s_uWire[0] = s_uWire[1] = -1; s_wire_seen = -1;
++}
++/* The textured program is bound. Uniforms stay with it between batches. */
++static void pbr_apply_uniforms(void) {
++    if (s_pbr_seen == s_pbr_seq) return;
++    GlPbr p;
++    SDL_LockSpinlock(&s_pbr_lock);
++    p = s_pbr_in; s_pbr_seen = s_pbr_seq;
++    SDL_UnlockSpinlock(&s_pbr_lock);
++    p_glUniform4f(s_uPb[0], p.on, p.emissive, p.rim, p.relief);
++    p_glUniform4f(s_uPb[1], p.gloss, p.sun, p.ambient, p.reflect);
++    const float *v[6] = {p.light, p.up, p.sun_color, p.sky, p.horizon, p.ground};
++    for (int i = 0; i < 6; i++) p_glUniform3f(s_uPb[2 + i], v[i][0], v[i][1], v[i][2]);
++}
++/* ---- Wireframe: one mode for both programs (WIRE_GLSL). ---- */
++void gl_renderer_set_wireframe(int mode) { __atomic_store_n(&s_wire_mode, mode, __ATOMIC_RELAXED); }
++/* Render thread. Leaves the program that was bound. */
++static void wire_apply_uniforms(void) {
++    const int mode = __atomic_load_n(&s_wire_mode, __ATOMIC_RELAXED);
++    if (mode == s_wire_seen && s_hr_scale == s_wire_scale) return;
++    s_wire_seen = mode; s_wire_scale = s_hr_scale;
++    GLint was = 0;
++    glGetIntegerv(0x8B8D /* GL_CURRENT_PROGRAM */, &was);
++    const GLuint pg[2] = {s_tex_prog, s_geo_prog};
++    const float px = s_hr_scale > 4 ? (float)s_hr_scale * 0.36f : 1.4f;
++    for (int i = 0; i < 2; i++) {
++        if (!pg[i]) continue;
++        if (s_uWire[i] < 0) s_uWire[i] = p_glGetUniformLocation(pg[i], "u_wire");
++        p_glUseProgram(pg[i]); p_glUniform4f(s_uWire[i], (float)mode, px, 0.0f, 0.0f);
++    }
++    p_glUseProgram((GLuint)was);
++}
++static void pbr_oct(const float n[3], float *o) {
++    const float s = fabsf(n[0]) + fabsf(n[1]) + fabsf(n[2]);
++    float x = s > 0 ? n[0] / s : 0.0f, y = s > 0 ? n[1] / s : 0.0f;
++    if (n[2] < 0.0f) {
++        const float ox = x;
++        x = (1.0f - fabsf(y)) * (ox >= 0.0f ? 1.0f : -1.0f);
++        y = (1.0f - fabsf(ox)) * (y >= 0.0f ? 1.0f : -1.0f);
++    }
++    o[0] = x; o[1] = y;
++}
++static int pbr_norm(float v[3]) {
++    const float l = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++    if (!(l > 1e-12f) || !isfinite(l)) return 0;
++    v[0] /= l; v[1] /= l; v[2] /= l;
++    return 1;
++}
++/* Once per batch: the projection centre and distance in VRAM coordinates. */
++static void pbr_projection(void) {
++    GtePostfxProjection p = {256, 160 * 65536, 120 * 65536};
++    (void)gte_postfx_projection_read(&p);
++    s_pbr_ih = 1.0f / (float)(p.h > 0 ? p.h : 256);
++    s_pbr_cx = (float)p.ofx / 65536.0f + (float)s_off_x;
++    s_pbr_cy = (float)p.ofy / 65536.0f + (float)s_off_y;
++}
++/* t0: the triangle's three new vertices at batch index `first`; z: view depth. */
++static void pbr_triangle(float *t0, int first, const float z[3], int kart) {
++    float P[3][3], ray[3][2], e1[3], e2[3], n[3], t[3];
++    for (int i = 0; i < 3; i++) t0[i * TEXV + PBR_AT + 7] = 0.0f;
++    if (!(z[0] > 0.5f && z[1] > 0.5f && z[2] > 0.5f)) return;
++    if (!s_pbr_any) pbr_projection();
++    for (int i = 0; i < 3; i++) {
++        ray[i][0] = (t0[i * TEXV] - s_pbr_cx) * s_pbr_ih;
++        ray[i][1] = (t0[i * TEXV + 1] - s_pbr_cy) * s_pbr_ih;
++        P[i][0] = ray[i][0] * z[i]; P[i][1] = ray[i][1] * z[i]; P[i][2] = z[i];
++    }
++    for (int k = 0; k < 3; k++) { e1[k] = P[1][k] - P[0][k]; e2[k] = P[2][k] - P[0][k]; }
++    n[0] = e1[1] * e2[2] - e1[2] * e2[1];
++    n[1] = e1[2] * e2[0] - e1[0] * e2[2];
++    n[2] = e1[0] * e2[1] - e1[1] * e2[0];
++    float face[3] = {n[0], n[1], n[2]};                       /* length = area */
++    if (!pbr_norm(n)) return;
++    if (n[0] * P[0][0] + n[1] * P[0][1] + n[2] * P[0][2] > 0.0f)
++        for (int k = 0; k < 3; k++) { n[k] = -n[k]; face[k] = -face[k]; }
++    const float du1 = t0[TEXV + 2] - t0[2], dv1 = t0[TEXV + 3] - t0[3];
++    const float du2 = t0[2 * TEXV + 2] - t0[2], dv2 = t0[2 * TEXV + 3] - t0[3];
++    const float det = du1 * dv2 - du2 * dv1, r = det < 0.0f ? -1.0f : 1.0f;
++    float b[3], sign = 1.0f;
++    for (int k = 0; k < 3; k++) { t[k] = (e1[k] * dv2 - e2[k] * dv1) * r; b[k] = (e2[k] * du1 - e1[k] * du2) * r; }
++    if (fabsf(det) < 1e-6f || !pbr_norm(t)) { t[0] = 1.0f; t[1] = t[2] = 0.0f; sign = 0.0f; }
++    else if ((n[1] * t[2] - n[2] * t[1]) * b[0] + (n[2] * t[0] - n[0] * t[2]) * b[1] +
++             (n[0] * t[1] - n[1] * t[0]) * b[2] < 0.0f) sign = -1.0f;
++    for (int i = 0; i < 3; i++) {
++        float *a = t0 + i * TEXV + PBR_AT;
++        PbrCorner *c = &s_pbr_c[first + i];
++        pbr_oct(n, a); a[2] = ray[i][0]; a[3] = ray[i][1];
++        pbr_oct(t, a + 4); a[6] = sign; a[7] = kart ? 3.0f : 1.0f;
++        c->x = t0[i * TEXV]; c->y = t0[i * TEXV + 1]; c->z = z[i];
++        c->n[0] = face[0]; c->n[1] = face[1]; c->n[2] = face[2];
++    }
++    s_pbr_any = 1; s_pbr_tris++;
++}
++static unsigned pbr_hash(const PbrCorner *c) {
++    union { float f; uint32_t u; } a = {c->x}, b = {c->y}, d = {c->z};
++    uint32_t h = a.u * 0x9E3779B1u ^ b.u * 0x85EBCA77u ^ d.u * 0xC2B2AE3Du;
++    return (h ^ (h >> 15)) & 4095u;
++}
++/* Shared corners of the finished batch get one smooth normal. The same model
++ * vertex goes through the GTE the same way, so equal corners are bit-equal. */
++static void pbr_finish_batch(float *v, int nverts) {
++    if (!s_pbr_any) return;
++    s_pbr_any = 0;
++    memset(s_pbr_head, 0xff, sizeof s_pbr_head);
++    for (int i = 0; i < nverts; i++) {
++        if (v[i * TEXV + PBR_AT + 7] < 0.5f) continue;
++        const unsigned h = pbr_hash(&s_pbr_c[i]);
++        s_pbr_c[i].next = s_pbr_head[h]; s_pbr_head[h] = i;
++    }
++    for (int i = 0; i < nverts; i++) {
++        if (v[i * TEXV + PBR_AT + 7] < 0.5f) continue;
++        const PbrCorner *c = &s_pbr_c[i];
++        const float li = c->n[0] * c->n[0] + c->n[1] * c->n[1] + c->n[2] * c->n[2];
++        float s[3] = {0.0f, 0.0f, 0.0f};
++        for (int j = s_pbr_head[pbr_hash(c)]; j >= 0; j = s_pbr_c[j].next) {
++            const PbrCorner *o = &s_pbr_c[j];
++            if (o->x != c->x || o->y != c->y || o->z != c->z) continue;
++            const float d = c->n[0] * o->n[0] + c->n[1] * o->n[1] + c->n[2] * o->n[2];
++            const float lo = o->n[0] * o->n[0] + o->n[1] * o->n[1] + o->n[2] * o->n[2];
++            if (d <= 0.0f || d * d < 0.45f * li * lo) continue;      /* sharper than about 48 degrees */
++            s[0] += o->n[0]; s[1] += o->n[1]; s[2] += o->n[2];
++        }
++        if (pbr_norm(s)) pbr_oct(s, &v[i * TEXV + PBR_AT]);
++    }
++}
++static GLuint pbr_material_texture(const uint8_t *nrm, const uint8_t *emi, int w, int h) {
++    GLuint t = 0;
++    glGenTextures(1, &t);
++    glBindTexture(PSXGL_TEXTURE_2D_ARRAY, t);
++    glPixelStorei(PSXGL_UNPACK_ROW_LENGTH, 0);
++    p_glTexImage3D(PSXGL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, w, h, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    p_glTexSubImage3D(PSXGL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, nrm);
++    p_glTexSubImage3D(PSXGL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, w, h, 1, GL_RGBA, GL_UNSIGNED_BYTE, emi);
++    glTexParameteri(PSXGL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++    glTexParameteri(PSXGL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(PSXGL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(PSXGL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    if (p_glGenerateMipmap) p_glGenerateMipmap(PSXGL_TEXTURE_2D_ARRAY);
++    return t;
++}
++static GLuint pbr_plain_material(void) {
++    if (!s_mat_none) {
++        const uint8_t n[4] = {128, 128, 166, 0}, e[4] = {0, 0, 0, 255};
++        s_mat_none = pbr_material_texture(n, e, 1, 1);
++    }
++    return s_mat_none;
++}
++/* Maps for one replacement; rgba NULL reads the picture back from its texture. */
++static GLuint pbr_build_material(GLuint tex, const GpuHdTextureImage *im, int kart) {
++    const int w = (int)im->width, h = (int)im->height, mw = w > 1 ? w / 2 : 1, mh = h > 1 ? h / 2 : 1;
++    const size_t mb = (size_t)mw * (size_t)mh * 4u;
++    uint8_t *own = NULL, *out = (uint8_t *)malloc(mb * 2u);
++    GLuint t = 0;
++    if (!im->rgba && out) {
++        own = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
++        if (own) {
++            glBindTexture(GL_TEXTURE_2D, tex);
++            glPixelStorei(GL_PACK_ALIGNMENT, 4);
++            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, own);
++        }
++    }
++    const uint8_t *src = im->rgba ? im->rgba : own;
++    if (src && out) {
++        s_pbr_files += hd_material_build(im->path, src, (uint32_t)w, (uint32_t)h,
++                                         im->rgba ? im->stride : (uint32_t)w * 4u, kart, out, out + mb);
++        t = pbr_material_texture(out, out + mb, mw, mh);
++        s_pbr_mats++;
++    }
++    free(own); free(out);
++    return t;
++}
+diff --git a/runtime/src/gl_postfx.inc b/runtime/src/gl_postfx.inc
+index 4cfa3e36..99e0ee6d 100644
+--- a/runtime/src/gl_postfx.inc
++++ b/runtime/src/gl_postfx.inc
+@@ -92,7 +92,7 @@ static PfxSurfMask s_smask[2];
+ /* `depth`: each surface's depth-stencil renderbuffer is blitted into a depth
+  * texture of its size (dtex/dfbo), then mapped to the window as view depth sz
+  * (GTE screen z; PGXP writes zn = 1 - 512/(sz + 256)) in an R32F texture. */
+-typedef struct { GLuint rb, dtex, dfbo; int w, h; } PfxSurfDepth;
++typedef struct { GLuint dtex, dfbo; int w, h; } PfxSurfDepth;
+ static PfxSurfDepth s_sdepth[2];
+ static GLuint s_depth_tex = 0, s_depth_fbo = 0, s_depth_map_prog = 0;
+ static GLint  s_dmap_uUv = -1, s_dmap_uS = -1, s_dmap_uSrc = -1, s_dmap_uDst = -1;
+@@ -171,16 +171,23 @@ static void pfx_stage_unload(PfxStage *st) {
+ 
+ /* Which stages read the mask decides whether draws keep it. */
+ static void pfx_mask_wanted_update(void) {
+-    gte_postfx_projection_enable(postfx_active());
++    gte_postfx_projection_enable(postfx_active() || s_pbr_on);
+     int want = 0;
+     for (int i = 0; i < PFX_NSTAGES; i++) {
+         if (!pfx_stage_on(i)) continue;
+         if (i == PFX_STAGE_BLOOM) want = 1;          /* the bloom preset reads it */
+         else if (s_pfx[i].loaded && s_pfx[i].chain.uses_mask) want = 1;
+     }
+-    s_pfx_depth_on = 0;
++    int depth = 0;
+     for (int i = 0; i < PFX_NSTAGES; i++)
+-        if (pfx_stage_on(i) && s_pfx[i].loaded && s_pfx[i].chain.uses_depth) s_pfx_depth_on = 1;
++        if (pfx_stage_on(i) && s_pfx[i].loaded && s_pfx[i].chain.uses_depth) depth = 1;
++    s_pfx_depth_on = depth;
++    if (depth != s_rec_depth) {     /* draws record their depth from now on */
++        if (s_raster_ok) { flush_flat_batch(); flush_tex_batch(); }
++        s_rec_depth = depth;
++        memset(s_rec_area, 0, sizeof s_rec_area); memset(s_rec_shown, 0, sizeof s_rec_shown);
++        pgxp_render_wanted_update();
++    }
+     if (want != s_bcls_on) { s_bcls_on = want; pgxp_render_wanted_update(); }
+ }
+ 
+@@ -389,10 +396,13 @@ static int pfx_mask_build(int fresh, int lw, int lh) {
+     return s_mask_ok;
+ }
+ 
+-/* Slot k: surface rb (tw x th) blitted into its depth texture. */
+-static int pfx_surf_depth(int k, GLuint fbo, GLuint rb, int tw, int th) {
++/* Slot k: the displayed rect r of a surface blitted into a depth texture of
++ * that size (the surfaces hold all of VRAM: copying them whole costs far more). */
++static int pfx_surf_depth(int k, GLuint fbo, const int r[4]) {
+     PfxSurfDepth *d = &s_sdepth[k];
+-    if (d->rb != rb || d->w != tw || d->h != th) {
++    const int tw = r[2] - r[0], th = r[3] - r[1];
++    if (tw <= 0 || th <= 0) return 0;
++    if (d->w != tw || d->h != th) {
+         if (!d->dtex) glGenTextures(1, &d->dtex);
+         glBindTexture(GL_TEXTURE_2D, d->dtex);
+         glTexImage2D(GL_TEXTURE_2D, 0, PSXGL_DEPTH24_STENCIL8, tw, th, 0,
+@@ -405,11 +415,11 @@ static int pfx_surf_depth(int k, GLuint fbo, GLuint rb, int tw, int th) {
+         if (!d->dfbo) p_glGenFramebuffers(1, &d->dfbo);
+         p_glBindFramebuffer(PSXGL_FRAMEBUFFER, d->dfbo);
+         p_glFramebufferTexture2D(PSXGL_FRAMEBUFFER, PSXGL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, d->dtex, 0);
+-        d->rb = rb; d->w = tw; d->h = th;
++        d->w = tw; d->h = th;
+     }
+     p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, fbo);
+     p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER, d->dfbo);
+-    p_glBlitFramebuffer(0, 0, tw, th, 0, 0, tw, th, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
++    p_glBlitFramebuffer(r[0], r[1], r[2], r[3], 0, 0, tw, th, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+     return 1;
+ }
+ static void pfx_depth_map(int k, const int r[4], int x0, int x1, int lh) {
+@@ -419,7 +429,7 @@ static void pfx_depth_map(int k, const int r[4], int x0, int x1, int lh) {
+     p_glActiveTexture(PSXGL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, s_sdepth[k].dtex);
+     p_glUniform1i(s_dmap_uS, 0);
+-    p_glUniform4i(s_dmap_uSrc, r[0], r[1], r[2], r[3]);
++    p_glUniform4i(s_dmap_uSrc, 0, 0, r[2] - r[0], r[3] - r[1]);
+     p_glUniform4f(s_dmap_uDst, (float)x0, (float)(x1 - x0), (float)lh, 0.0f);
+     post_fullscreen(s_depth_map_prog, s_dmap_uUv);
+     glBindTexture(GL_TEXTURE_2D, 0);
+@@ -435,8 +445,8 @@ static int pfx_depth_build(int fresh, int lw, int lh) {
+             "  int sx = u_src.x + int(floor((f.x - u_dst.x) * float(u_src.z - u_src.x) / u_dst.y));\n"
+             "  int sy = u_src.y + int(floor((u_dst.z - f.y) * float(u_src.w - u_src.y) / u_dst.z));\n"
+             "  float d = texelFetch(u_s, ivec2(sx, sy), 0).r;\n"
+-            "  /* zn = 2d - 1 = 1 - 512/(sz + 256); d = 0.5 is the zn = 0 of 2D draws */\n"
+-            "  float sz = (d >= 0.999999 || abs(d - 0.5) < 1e-6) ? 0.0 : 256.0 / max(1.0 - d, 1e-6) - 256.0;\n"
++            "  /* zn = 2d - 1 = 1 - 512/(sz + 256); d = 0.5 is the zn = 0 of 2D draws (-1) */\n"
++            "  float sz = d >= 0.999999 ? 0.0 : abs(d - 0.5) < 1e-6 ? -1.0 : 256.0 / max(1.0 - d, 1e-6) - 256.0;\n"
+             "  o = vec4(sz);\n"
+             "}\n");
+         if (!s_depth_map_prog) return 0;
+@@ -451,9 +461,9 @@ static int pfx_depth_build(int fresh, int lw, int lh) {
+         s_depth_w = lw; s_depth_h = lh; s_depth_ok = 0;
+     }
+     if (fresh && s_mask_src_valid) {
+-        pfx_surf_depth(0, s_mask_src_fbo, s_mask_src_rb, s_mask_src_tw, s_mask_src_th);
++        pfx_surf_depth(0, s_mask_src_fbo, s_mask_src);
+         if (s_mask_ctr_valid)
+-            pfx_surf_depth(1, s_mask_ctr_fbo, s_mask_ctr_rb, s_mask_ctr_tw, s_mask_ctr_th);
++            pfx_surf_depth(1, s_mask_ctr_fbo, s_mask_ctr);
+         pfx_depth_map(0, s_mask_src, 0, lw, lh);
+         if (s_mask_ctr_valid) {
+             const int c0 = (int)lrintf(s_mask_ctr_x0 * (float)lw), c1 = (int)lrintf(s_mask_ctr_x1 * (float)lw);
+diff --git a/runtime/src/gpu.c b/runtime/src/gpu.c
+index eac5959b..8f2030f6 100644
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -5512,6 +5512,11 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
+         pgxp_note_triangle_detail(&rec);
+     }
+     const int depth = want_depth && vz[0] && vz[1] && vz[2];
++    if (depth) {   /* far view (battlechase): undo the shrunken camera */
++        extern float psx_gpu_far_scale(uint32_t address);
++        const float k = psx_gpu_far_scale(gp0_cmd_source_addr);
++        if (k != 1.0f) { vz[0] *= k; vz[1] *= k; vz[2] *= k; }
++    }
+     if (!any_precise && !depth) {
+         gr_set_precise_triangle(0, 0,0, 0,0, 0,0);
+         return;
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index 25277e1d..bfd29313 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -97,6 +97,8 @@
+ #include "psx_capture.h"
+ #include "psx_savestate_menu.h"
+ #include "psx_host_menu.h"
++#include "gl_pbr.h"
++#include "pbr_glsl.h"
+ #include "host_time.h"
+ #include "latency_ring.h"
+ #include "gpu_timeline.h"
+@@ -326,6 +328,10 @@ static PFN_glGenVertexArrays   p_glGenVertexArrays;
+ static PFN_glBindVertexArray   p_glBindVertexArray;
+ static PFN_glActiveTexture     p_glActiveTexture;
+ static PFN_glGenerateMipmap    p_glGenerateMipmap;
++typedef void (APIENTRY *PFN_psx_glTexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
++typedef void (APIENTRY *PFN_psx_glTexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *);
++static PFN_psx_glTexImage3D    p_glTexImage3D;
++static PFN_psx_glTexSubImage3D p_glTexSubImage3D;
+ static PFN_glGenBuffers        p_glGenBuffers;
+ static PFN_glDeleteBuffers     p_glDeleteBuffers;
+ static PFN_glDeleteVertexArrays p_glDeleteVertexArrays;
+@@ -389,6 +395,7 @@ static void APIENTRY gl_bind_fb_redirect(GLenum target, GLuint fb) {
+ 
+ static int load_modern_gl(void) {
+     int ok = 1;
++#define PSXGL_TEXTURE_2D_ARRAY 0x8C1A
+ #define LOAD(p, n) do { p = (void *)SDL_GL_GetProcAddress(n); if (!p) ok = 0; } while (0)
+     LOAD(p_glCreateShader, "glCreateShader");   LOAD(p_glShaderSource, "glShaderSource");
+     LOAD(p_glCompileShader, "glCompileShader"); LOAD(p_glGetShaderiv, "glGetShaderiv");
+@@ -408,6 +415,7 @@ static int load_modern_gl(void) {
+     LOAD(p_glGenVertexArrays, "glGenVertexArrays"); LOAD(p_glBindVertexArray, "glBindVertexArray");
+     LOAD(p_glActiveTexture, "glActiveTexture");  LOAD(p_glGenBuffers, "glGenBuffers");
+     LOAD(p_glGenerateMipmap, "glGenerateMipmap");
++    LOAD(p_glTexImage3D, "glTexImage3D"); LOAD(p_glTexSubImage3D, "glTexSubImage3D");
+     LOAD(p_glDeleteBuffers, "glDeleteBuffers"); LOAD(p_glDeleteVertexArrays, "glDeleteVertexArrays");
+     LOAD(p_glBindBuffer, "glBindBuffer");        LOAD(p_glBufferData, "glBufferData");
+     LOAD(p_glVertexAttribPointer, "glVertexAttribPointer");
+@@ -525,7 +533,7 @@ enum {
+     RTH_WIDE_RECOVERY, RTH_INTERP_SUSPENDED, RTH_PRESENT_VRAM,
+     RTH_PRESENT_WIDE, RTH_STATE, RTH_PEEK, RTH_RING_CAPTURE, RTH_DYN_STEP,
+     RTH_FRAME, RTH_FG_SRC, RTH_DEPTH, RTH_HD_NOTE, RTH_DITHER, RTH_WIDE_FEEDBACK,
+-    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY
++    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY, RTH_TRI_EX
+ };
+ /* GP0(A0) whose payload gpu.c is still streaming into its array (the
+  * facade's vram_upload_open, emulation thread), tracked whatever the HD
+@@ -534,6 +542,23 @@ enum {
+  * (even a full-VRAM TRACK_UPLOAD) never ends it; only the commit, GP1(01h),
+  * a reset or a savestate restored outside A0 do. */
+ static int s_rth_a0_open = 0;
++/* An A0 under HD authority that keeps the render thread going. Taking the
++ * context at every header drained the whole queue: a title that recolours a
++ * palette every frame ran its picture and its game code one after the other.
++ * Without destination-mask checking the payload depends on nothing but its
++ * own words, so gpu.c may stage it in its array and hand the finished
++ * rectangle over at the commit, exactly as under GPU authority. Should the
++ * context be needed halfway, publishing the native VRAM keeps the words that
++ * are already in (s_rth_a0_rect). */
++static int s_rth_a0_async = 0, s_rthe_mask_check = 1;
++static int s_rth_a0_rect[4] = { 0, 0, 1024, 512 };
++int g_psx_mod_sync_uploads = 0;       /* 1: the old behaviour, to compare */
++/* The title never reads its picture back and never textures from it (set by
++ * the mod, races only): the hidden native-resolution copy of draws clipped to
++ * the two display buffers is not needed. */
++int g_psx_mod_skip_native = 0;
++int g_psx_mod_hd_memo = 1;            /* 0: look every triangle up again */
++static void hd_memo_forget(void);
+ /* HD authority requested while an A0 streams under GPU authority: its
+  * received words exist only in gpu.c's array (the FBO gets the whole rect at
+  * the commit), so ensure_cpu's readback would overwrite them. The switch
+@@ -594,6 +619,7 @@ static void rth_rebind_vram(uint16_t *vram) {
+ static int  rth_rec_ints(uint16_t op, uint16_t flags, int n, const int32_t *v);
+ static uint16_t rth_prim_flags(void);
+ static int  rth_record_present(uint16_t op, int n, const int32_t *v);
++static void rth_flush_overrides(void);
+ static int  rth_mirror_wide_present_ok(int base_x);
+ static void rth_ring_capture_now(const int32_t *a);
+ /* Emulation-side mirror: the recorded wide target is a live surface. */
+@@ -826,7 +852,7 @@ static GLuint s_tex_prog = 0, s_tex_vao = 0, s_tex_vbo = 0;
+  * fragment shader read the noperspective varying — i.e. bit-identical to the
+  * pre-feature pipeline. twin is the prim's GP0(E2h) texture window, its low 20
+  * bits as a whole float (mask x, mask y, offset x, offset y; 5 bits each). */
+-#define TEXV 27
++#define TEXV 35
+ static GLuint s_blit_prog = 0, s_blit_vao = 0, s_blit_vbo = 0;
+ static GLuint s_blit_hi_prog = 0;            /* windowed hi surface blit */
+ static GLint  s_uBhSrc = -1, s_uBhPass = -1, s_uBhMaskset = -1, s_uBhSrcDiv = -1;
+@@ -859,6 +885,18 @@ static int     s_pgxp_depth = 0, s_pgxp_cpersp = 0, s_pgxp_seam = 0;
+ static float   s_pgxp_depth_threshold = 4096.0f;   /* SZ units, as DuckStation */
+ static int     s_depth_need_clear = 1, s_depth_used = 0;
+ static float   s_depth_last_avg = 0.0f;
++/* Recorded depth (mode 3, gl_postfx.inc): while a post effect reads `depth` and
++ * the PGXP depth buffer is off, every draw writes the depth of what it shows,
++ * in painter order and without a test, so the picture stays exactly the same.
++ * 3D triangles write their SZ, 2D ones the zn = 0 that marks them (HUD). The
++ * depth of a drawing area is cleared at its first 3D triangle of a frame: 2D
++ * that came before it (the sky) reads as "nothing there". */
++static int     s_rec_depth = 0;
++typedef struct { int x1, y1, x2, y2, fresh; } RecArea;
++static RecArea s_rec_area[8];
++static int     s_rec_next = 0;
++static RecArea s_rec_shown[4];             /* displayed rects; fresh = on screen since */
++static int     s_rec_shown_next = 0;
+ static uint64_t s_depth_clears = 0, s_depth_tris = 0, s_seam_tris = 0;
+ /* Why each depth clear ran (pgxp TCP depth_clear_reasons): the request
+  * pending when it ran. */
+@@ -869,7 +907,10 @@ static uint64_t s_depth_clear_reason[DCLR_N];
+ 
+ /* TEX program uniforms. */
+ static GLint s_uVram = -1, s_uTpage = -1, s_uClut = -1, s_uDepth = -1;
+-static GLint s_uHdTexture = -1;
++/* Replacement textures of one batch: a scene alternates between dozens of them
++ * per primitive, so each batch carries several and the vertex names its slot. */
++#define HD_SLOTS 7   /* + as many material arrays + VRAM + palette = 16 units */
++static GLint s_uHdTexture[HD_SLOTS] = {-1,-1,-1,-1,-1,-1,-1}, s_uHdMaterial[HD_SLOTS] = {-1,-1,-1,-1,-1,-1,-1};
+ static GLint s_uPalette = -1;
+ static GLint s_uRaw = -1, s_uSemipass = -1, s_uSemimode = -1;
+ static GLint s_uMaskset = -1;
+@@ -1950,6 +1991,114 @@ static const char *PRESENT_FS =
+     "  if (u_gamma > 0.0 && u_gamma != 1.0) c.rgb = pow(max(c.rgb, vec3(0.0)), vec3(1.0 / u_gamma));\n"
+     "  frag = c;\n"
+     "}\n";
++/* Battle & Chase: line anti-aliasing (gl_renderer_set_line_aa). Runs where the
++ * rendered image is scaled to the window, on the exact source texels: finds the
++ * staircase of every edge (up to LN_MAX texels both ways), reconstructs the
++ * straight line behind it and samples the colour on the right side of that line
++ * at OUTPUT resolution. Corners (steps of two texels or more: letters, counters,
++ * pixel art) are left alone. A program of its own: when a driver refuses it, the
++ * normal present path stays in charge. */
++static const char *LINE_AA_FS =
++    "#version 330\n"
++    "in vec2 v_uv; uniform sampler2D u_tex; out vec4 frag;\n"
++    "uniform vec4 u_uv_rect;\n"
++    "uniform vec2 u_tex_size;\n"
++    "uniform vec2 u_ppt;   /* output px per texel */\n"
++    "uniform float u_gamma;\n"
++    "#define LN_THR 0.12\n"
++    "#define LN_MAX 24\n"
++    "ivec2 ln_lo, ln_hi;\n"
++    "vec3 ln_t(ivec2 p){ return texelFetch(u_tex, clamp(p, ln_lo, ln_hi), 0).rgb; }\n"
++    "float ln_d(vec3 a, vec3 b){ vec3 d = abs(a - b); return max(max(d.r, d.g), d.b); }\n"
++    "vec2 ln_end(ivec2 a, ivec2 n, ivec2 s){\n"
++    "  vec3 A = ln_t(a), B = ln_t(a + n);\n"
++    "  for (int k = 1; k <= LN_MAX; k++) {\n"
++    "    ivec2 p = a + s * k;\n"
++    "    vec3 P = ln_t(p), Q = ln_t(p + n);\n"
++    "    float e = ln_d(P, Q);\n"
++    "    if (e > LN_THR) {\n"
++    "      if (ln_d(P, A) >= ln_d(P, B) + 0.02) return vec2(float(k - 1), 0.0);\n"
++    "      A = mix(A, P, 0.25); B = mix(B, Q, 0.25);\n"
++    "      continue;\n"
++    "    }\n"
++    "    vec3 M = (P + Q) * 0.5;\n"
++    "    float da = ln_d(M, A), db = ln_d(M, B), t = 0.0;\n"
++    "    if (db < 0.6 * da) { vec3 q = ln_t(p - n); t = ln_d(q, A) > ln_d(q, M) ? 0.0 : -1.0; }\n"
++    "    else if (da < 0.6 * db) { vec3 q = ln_t(p + 2 * n); t = ln_d(q, B) > ln_d(q, M) ? 0.0 : 1.0; }\n"
++    "    return vec2(float(k - 1), t);\n"
++    "  }\n"
++    "  return vec2(float(LN_MAX), 0.0);\n"
++    "}\n"
++    "vec3 ln_run(ivec2 a, ivec2 n, ivec2 s, float x){\n"
++    "  vec2 l = ln_end(a, n, -s), r = ln_end(a, n, s);\n"
++    "  float L = l.x + r.x + 1.0, u = (l.x + x) / L;\n"
++    "  vec2 e = x < 0.5 ? l : r;   /* the run turns into the next step right here? */\n"
++    "  return vec3(L, u < 0.5 ? l.y * (0.5 - u) : r.y * (u - 0.5), e.x < 0.5 ? abs(e.y) : 0.0);\n"
++    "}\n"
++    "vec4 ln_flat(vec2 uv){\n"
++    "  if (max(u_ppt.x, u_ppt.y) >= 0.8) return texture(u_tex, uv);\n"
++    "  vec2 fp = 1.0 / u_ppt, nf = clamp(ceil(fp * 0.5), vec2(1.0), vec2(8.0)), st = fp / nf;\n"
++    "  vec2 b = uv * u_tex_size - 0.5 * fp + 0.5 * st, lo = vec2(ln_lo) + 0.5, hi = vec2(ln_hi) + 0.5;\n"
++    "  vec4 s = vec4(0.0);\n"
++    "  for (int j = 0; j < int(nf.y); j++) for (int i = 0; i < int(nf.x); i++)\n"
++    "    s += texture(u_tex, clamp(b + vec2(i, j) * st, lo, hi) / u_tex_size);\n"
++    "  return s / (nf.x * nf.y);\n"
++    "}\n"
++    "vec4 lijn(vec2 uv){\n"
++    "  vec2 a0 = min(u_uv_rect.xy, u_uv_rect.zw) * u_tex_size, a1 = max(u_uv_rect.xy, u_uv_rect.zw) * u_tex_size;\n"
++    "  ln_lo = ivec2(floor(a0 + 0.01)); ln_hi = ivec2(ceil(a1 - 0.01)) - 1;\n"
++    "  vec2 pp = uv * u_tex_size; ivec2 c = ivec2(floor(pp)); vec2 f = pp - vec2(c);\n"
++    "  vec3 C = ln_t(c);\n"
++    "  bool U = ln_d(C, ln_t(c + ivec2(0, -1))) > LN_THR, D = ln_d(C, ln_t(c + ivec2(0, 1))) > LN_THR;\n"
++    "  bool Lf = ln_d(C, ln_t(c + ivec2(-1, 0))) > LN_THR, R = ln_d(C, ln_t(c + ivec2(1, 0))) > LN_THR;\n"
++    "  if (!(U || D || Lf || R)) return ln_flat(uv);\n"
++    "  vec3 u = vec3(0.0), d = vec3(0.0), l = vec3(0.0), r = vec3(0.0); vec2 sp = pp, cc = vec2(c) + 0.5;\n"
++    "  if (U)  u = ln_run(c, ivec2(0, -1), ivec2(1, 0), f.x);\n"
++    "  if (D)  d = ln_run(c, ivec2(0, 1),  ivec2(1, 0), f.x);\n"
++    "  if (Lf) l = ln_run(c, ivec2(-1, 0), ivec2(0, 1), f.y);\n"
++    "  if (R)  r = ln_run(c, ivec2(1, 0),  ivec2(0, 1), f.y);\n"
++    "  bool hor = max(u.x, d.x) >= max(l.x, r.x), up = f.y < 0.5, le = f.x < 0.5;\n"
++    "  vec3 qy = up ? u : d, qx = le ? l : r;\n"
++    "  float gx = clamp(((le ? -f.x : f.x - 1.0) - qx.y) * u_ppt.x + 0.5, 0.0, 1.0);\n"
++    "  float gy = clamp(((up ? -f.y : f.y - 1.0) - qy.y) * u_ppt.y + 0.5, 0.0, 1.0);\n"
++    "  /* The side step of a slanted line belongs to that line: do not draw it. */\n"
++    "  if (hor && max(u.z, d.z) > 0.0) gx = 0.0;\n"
++    "  if (!hor && max(l.z, r.z) > 0.0) gy = 0.0;\n"
++    "  if (le ? Lf : R) sp.x = cc.x + (le ? -gx : gx);\n"
++    "  if (up ? U : D)  sp.y = cc.y + (up ? -gy : gy);\n"
++    "  return texture(u_tex, clamp(sp, vec2(ln_lo) + 0.5, vec2(ln_hi) + 0.5) / u_tex_size);\n"
++    "}\n"
++    "void main(){\n"
++    "  frag = lijn(v_uv);\n"
++    "  if (u_gamma > 0.0 && u_gamma != 1.0) frag.rgb = pow(max(frag.rgb, vec3(0.0)), vec3(1.0 / u_gamma));\n"
++    "}\n";
++static int    s_line_aa = 0;          /* 0 off, 1 on, -1 = this driver refused the program */
++static GLuint s_line_prog = 0;
++static GLint  s_line_uTex = -1, s_line_uUv = -1, s_line_uSize = -1, s_line_uPpt = -1, s_line_uGamma = -1;
++int gl_renderer_set_line_aa(int on);
++int gl_renderer_line_aa(void);
++int gl_renderer_set_line_aa(int on) {
++    GL_RT_SYNC("line_aa");
++    if (s_line_aa >= 0) s_line_aa = on ? 1 : 0;
++    return s_line_aa;
++}
++int gl_renderer_line_aa(void) {
++    GL_RT_SYNC("line_aa");
++    return s_line_aa;
++}
++/* Render thread / context owner only: build on first use. */
++static int line_aa_ready(void) {
++    if (s_line_aa != 1) return 0;
++    if (s_line_prog) return 1;
++    s_line_prog = build_program(PRESENT_VS, LINE_AA_FS);
++    if (!s_line_prog) { s_line_aa = -1; return 0; }
++    s_line_uTex  = p_glGetUniformLocation(s_line_prog, "u_tex");
++    s_line_uUv   = p_glGetUniformLocation(s_line_prog, "u_uv_rect");
++    s_line_uSize = p_glGetUniformLocation(s_line_prog, "u_tex_size");
++    s_line_uPpt  = p_glGetUniformLocation(s_line_prog, "u_ppt");
++    s_line_uGamma = p_glGetUniformLocation(s_line_prog, "u_gamma");
++    return 1;
++}
+ /* Geometry: position in VRAM pixels (draw offset already applied by gpu.c),
+  * color rgb in 0..1, color a = mask bit (0/1). The clip transform is in
+  * native VRAM space; the viewport at S* the size scales rasterization.
+@@ -1985,6 +2134,18 @@ static const char *PRESENT_FS =
+     "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0);\n" \
+     "  return u_accurate != 0 ? k * (8.0 / 255.0) : k / 31.0;   /* the surface's basis */\n" \
+     "}\n"
++/* Wireframe (gl_renderer_set_wireframe): u_wire = mode, line width in px of
++ * the surface. 1 = lines on a dark body (hidden lines stay hidden), 2 = lines
++ * over the normal picture. Only PGXP-proven 3D triangles; the corner weights
++ * come from gl_VertexID, so every batch must start at a multiple of 3. */
++#define WIRE_GLSL \
++    "uniform vec4 u_wire; noperspective in vec3 v_bc;\n" \
++    "float wire_edge(){ vec3 f = max(fwidth(v_bc), vec3(1e-6)), d = v_bc / f; float m = min(d.x, min(d.y, d.z));\n" \
++    "  float big = max(f.x, max(f.y, f.z));\n" \
++    "  return (1.0 - smoothstep(u_wire.y * 0.5, u_wire.y * 0.5 + 1.0, m)) * clamp(0.30 / big, 0.18, 1.0); }\n" \
++    "vec3 wire_color(vec3 c, float e){ float t = max(c.r, max(c.g, c.b)); vec3 k = t > 0.02 ? c / t : vec3(0.3, 0.8, 1.0);\n" \
++    "  k = mix(k, vec3(0.15, 0.85, 1.0), 0.35);\n" \
++    "  return u_wire.x < 1.5 ? mix(vec3(0.005, 0.012, 0.035) + c * 0.035, k * 0.86, e) : mix(c * 0.92, mix(k, vec3(1.0), 0.45) * 0.80, e); }\n"
+ static const char *GEO_VS =
+     "#version 330\n"
+     "layout(location=0) in vec2 a_pos;\n"
+@@ -2001,8 +2162,9 @@ static const char *GEO_VS =
+     "noperspective out float v_b3d;   /* bloom source: 1 on a PGXP 3D vertex */\n"
+     "noperspective out vec2 v_npos;  /* native VRAM position (dithering) */\n"
+     "flat out int v_dith;            /* this primitive is dither-eligible */\n"
++    "noperspective out vec3 v_bc;    /* corner weights: wireframe */\n"
+     "void main(){\n"
+-    "  v_npos = a_pos;\n"
++    "  v_npos = a_pos; v_bc = vec3(equal(ivec3(gl_VertexID % 3), ivec3(0,1,2)));\n"
+     "  /* a_col.a carries the mask bit (0/1) and, for a PGXP 3D vertex, its\n"
+     "   * GTE SZ: a = mask + 2*(sz + 65536*cp), cp = perspective colour. A\n"
+     "   * negative a is a depth-clear vertex (beyond every SZ, inside the far plane). */\n"
+@@ -2032,10 +2194,11 @@ static const char *GEO_FS =
+     "uniform int u_bcls;   /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark */\n"
+     "uniform int u_badd;   /* this batch blends additively */\n"
+     "noperspective in vec2 v_npos; flat in int v_dith;\n"
+-    PSX_DITHER_GLSL
++    PSX_DITHER_GLSL WIRE_GLSL
+     "void main(){\n"
+     "  if (u_bcls != 0) { if (u_bcls == 1 && !(v_b3d > 0.999 || u_badd != 0)) discard; frag = vec4(0.0); return; }\n"
+     "  frag = v_cp != 0 ? vec4(v_col_p, v_col.a) : v_col;\n"
++    "  if (u_wire.x > 0.5 && v_b3d > 0.999) { float e = wire_edge(); if (u_badd != 0 && e < 0.02) discard; frag.rgb = wire_color(frag.rgb, e); return; }\n"
+     "  frag.rgb = psx_dither(frag.rgb, v_npos, v_dith); }\n";
+ 
+ /* Textured prims: sample raw 1555 VRAM (integer), CLUT decode per depth,
+@@ -2066,6 +2229,11 @@ static const char *TEX_VS =
+     "layout(location=10) in float a_twin; /* GP0(E2h) bits 0..19 */\n"
+     "layout(location=11) in vec4 a_hd_source; /* page origin + native extent */\n"
+     "layout(location=12) in float a_hd_mode;\n"
++    "layout(location=14) in vec4 a_nray;   /* PBR: normal (octahedral), eye ray */\n"
++    "layout(location=15) in vec4 a_tan;    /* PBR: tangent (octahedral), handedness, code */\n"
++    "smooth out vec3 v_nrm; smooth out vec3 v_tan; noperspective out vec2 v_ray;\n"
++    "flat out float v_tsgn; flat out int v_lit;\n"
++    "vec3 unoct(vec2 e){ vec3 v=vec3(e,1.0-abs(e.x)-abs(e.y)); if(v.z<0.0) v.xy=(1.0-abs(v.yx))*vec2(v.x>=0.0?1.0:-1.0,v.y>=0.0?1.0:-1.0); return normalize(v); }\n"
+     "layout(location=13) in float a_filter; /* 0 nearest, 1 bilinear, 2 stable */\n"
+     "uniform float u_shift;\n"
+     "uniform float u_xoff;   /* native-wide x translation (px); 0 canonical */\n"
+@@ -2080,12 +2248,15 @@ static const char *TEX_VS =
+     "flat out int v_raw; flat out ivec4 v_limits; flat out int v_semi;\n"
+     "flat out int v_dith;\n"
+     "flat out int v_twin;\n"
+-    "flat out vec4 v_hd_source; flat out int v_hd_mode;\n"
++    "flat out vec4 v_hd_source; flat out int v_hd_mode; flat out int v_hd_slot;\n"
+     "flat out int v_filter;\n"
+     "smooth out vec3 v_col_p; flat out int v_cp;\n"
+     "noperspective out float v_b3d;   /* bloom source: 1 on a PGXP 3D vertex */\n"
+     "noperspective out vec2 v_npos;  /* native VRAM position (dithering) */\n"
+-    "void main(){ v_uv = a_uv; v_uv_p = a_uv; v_col = a_col; v_col_p = a_col.rgb;\n"
++    "noperspective out vec3 v_bc;    /* corner weights: wireframe */\n"
++    "void main(){ v_bc = vec3(equal(ivec3(gl_VertexID % 3), ivec3(0,1,2))); v_lit=int(a_tan.w+0.5); v_tsgn=a_tan.z; v_ray=a_nray.zw;\n"
++    "  v_nrm = v_lit!=0 ? unoct(a_nray.xy) : vec3(0.0,0.0,-1.0); v_tan = v_lit!=0 ? unoct(a_tan.xy) : vec3(1.0,0.0,0.0);\n"
++    "  v_uv = a_uv; v_uv_p = a_uv; v_col = a_col; v_col_p = a_col.rgb;\n"
+     "  v_npos = a_pos;\n"
+     "  v_persp = (a_q > 0.0) ? 1 : 0;\n"
+     "  v_tpage = ivec2(a_tpage + 0.5); v_clut = ivec2(a_clut + 0.5);\n"
+@@ -2094,7 +2265,7 @@ static const char *TEX_VS =
+     "  v_dith = v_semi >> 3; v_semi &= 7;   /* +8: dither-eligible primitive */\n"
+     "  v_twin = int(a_twin + 0.5);\n"
+     "  v_filter = int(a_filter + 0.5);\n"
+-    "  v_hd_source=a_hd_source; v_hd_mode=int(a_hd_mode+0.5);\n"
++    "  v_hd_source=a_hd_source; v_hd_mode=int(a_hd_mode+0.5)&7; v_hd_slot=int(a_hd_mode+0.5)>>3;\n"
+     "  v_limits = ivec4(floor(a_limits + 0.5));\n"
+     "  /* u_shift: align GL's center-sample grid with the PS1 integer grid (see\n"
+     "   * GEO_VS) so interpolated uv at a fragment equals the PS1 DDA value. */\n"
+@@ -2125,7 +2296,7 @@ static const char *TEX_FS =
+     "smooth in vec2 v_uv_p; flat in int v_persp;\n"
+     "smooth in vec3 v_col_p; flat in int v_cp;\n"
+     "noperspective in vec2 v_npos;\n"
+-    PSX_DITHER_GLSL
++    PSX_DITHER_GLSL WIRE_GLSL
+     "out vec4 frag; out vec4 blend_factor;\n"
+     "noperspective in float v_b3d;\n"
+     "uniform int u_bcls;      /* bloom source pass (gl_postfx.inc): 0 off, 2 clear, 1 mark */\n"
+@@ -2138,8 +2309,56 @@ static const char *TEX_FS =
+     "flat in int v_dith;      /* dither-eligible (modulated polygon, E1 bit 9) */\n"
+     "flat in int v_twin;      /* texture window, GP0(E2h) bits 0..19 */\n"
+     "flat in int v_filter;    /* sampling mode belongs to this primitive */\n"
+-    "flat in vec4 v_hd_source; flat in int v_hd_mode;\n"
+-    "uniform sampler2D u_hd_texture;\n"
++    "flat in vec4 v_hd_source; flat in int v_hd_mode; flat in int v_hd_slot;\n"
++    "uniform sampler2D u_hd_tex0,u_hd_tex1,u_hd_tex2,u_hd_tex3,u_hd_tex4,u_hd_tex5,u_hd_tex6;\n"
++    "uniform sampler2DArray u_hd_mat0,u_hd_mat1,u_hd_mat2,u_hd_mat3,u_hd_mat4,u_hd_mat5,u_hd_mat6;\n"
++    "ivec2 hd_size(){\n"
++    "  switch(v_hd_slot){\n"
++    "    case 0: return textureSize(u_hd_tex0,0);\n"
++    "    case 1: return textureSize(u_hd_tex1,0);\n"
++    "    case 2: return textureSize(u_hd_tex2,0);\n"
++    "    case 3: return textureSize(u_hd_tex3,0);\n"
++    "    case 4: return textureSize(u_hd_tex4,0);\n"
++    "    case 5: return textureSize(u_hd_tex5,0);\n"
++    "    default: return textureSize(u_hd_tex6,0);\n"
++    "  }\n"
++    "}\n"
++    "vec4 hd_fetch(ivec2 p){\n"
++    "  switch(v_hd_slot){\n"
++    "    case 0: return texelFetch(u_hd_tex0,p,0);\n"
++    "    case 1: return texelFetch(u_hd_tex1,p,0);\n"
++    "    case 2: return texelFetch(u_hd_tex2,p,0);\n"
++    "    case 3: return texelFetch(u_hd_tex3,p,0);\n"
++    "    case 4: return texelFetch(u_hd_tex4,p,0);\n"
++    "    case 5: return texelFetch(u_hd_tex5,p,0);\n"
++    "    default: return texelFetch(u_hd_tex6,p,0);\n"
++    "  }\n"
++    "}\n"
++    "vec4 hd_grad(vec2 t, vec2 gx, vec2 gy){\n"
++    "  switch(v_hd_slot){\n"
++    "    case 0: return textureGrad(u_hd_tex0,t,gx,gy);\n"
++    "    case 1: return textureGrad(u_hd_tex1,t,gx,gy);\n"
++    "    case 2: return textureGrad(u_hd_tex2,t,gx,gy);\n"
++    "    case 3: return textureGrad(u_hd_tex3,t,gx,gy);\n"
++    "    case 4: return textureGrad(u_hd_tex4,t,gx,gy);\n"
++    "    case 5: return textureGrad(u_hd_tex5,t,gx,gy);\n"
++    "    default: return textureGrad(u_hd_tex6,t,gx,gy);\n"
++    "  }\n"
++    "}\n"
++    "vec4 mat_grad(vec3 t, vec2 gx, vec2 gy){\n"
++    "  switch(v_hd_slot){\n"
++    "    case 0: return textureGrad(u_hd_mat0,t,gx,gy);\n"
++    "    case 1: return textureGrad(u_hd_mat1,t,gx,gy);\n"
++    "    case 2: return textureGrad(u_hd_mat2,t,gx,gy);\n"
++    "    case 3: return textureGrad(u_hd_mat3,t,gx,gy);\n"
++    "    case 4: return textureGrad(u_hd_mat4,t,gx,gy);\n"
++    "    case 5: return textureGrad(u_hd_mat5,t,gx,gy);\n"
++    "    default: return textureGrad(u_hd_mat6,t,gx,gy);\n"
++    "  }\n"
++    "}\n"
++    "smooth in vec3 v_nrm; smooth in vec3 v_tan; noperspective in vec2 v_ray;\n"
++    "flat in float v_tsgn; flat in int v_lit;\n"
++    PBR_GLSL
+     "uniform usampler2D u_vram;\n"
+     "uniform usampler2D u_palette;\n"
+     "uniform int u_semipass;  /* 0=all texels, 1=STP=0 only, 2=STP=1 only */\n"
+@@ -2218,9 +2437,9 @@ static const char *TEX_FS =
+     "    p=q;\n"
+     "  }\n"
+     "  vec2 t=(vec2(p)+f-v_hd_source.xy)/v_hd_source.zw;\n"
+-    "  ivec2 size=textureSize(u_hd_texture,0);\n"
++    "  ivec2 size=hd_size();\n"
+     "  ivec2 at=clamp(ivec2(floor(t*vec2(size))),ivec2(0),size-ivec2(1));\n"
+-    "  return texelFetch(u_hd_texture,at,0);\n"
++    "  return hd_fetch(at);\n"
+     "}\n"
+     /* Filtered replacement sampling (any texture filter but nearest): the
+      * replacement's mip chain through textureGrad, the footprint clamped to the
+@@ -2228,11 +2447,11 @@ static const char *TEX_FS =
+      * window (repeat) or a UV outside the page stays on hd_texel. */
+     "vec4 hd_texel_filtered(vec2 uv, vec2 dx, vec2 dy){\n"
+     "  if((v_twin&1023)!=0 || any(lessThan(uv,vec2(0.0))) || any(greaterThanEqual(uv,vec2(256.0)))) return hd_texel(uv);\n"
+-    "  vec2 sz=vec2(textureSize(u_hd_texture,0));\n"
++    "  vec2 sz=vec2(hd_size());\n"
+     "  vec2 lo=(vec2(v_limits.xy)-v_hd_source.xy)/v_hd_source.zw+0.5/sz;\n"
+     "  vec2 hi=(vec2(v_limits.zw)+1.0-v_hd_source.xy)/v_hd_source.zw-0.5/sz;\n"
+     "  vec2 t=clamp((uv-v_hd_source.xy)/v_hd_source.zw,lo,max(lo,hi));\n"
+-    "  return textureGrad(u_hd_texture,t,dx/v_hd_source.zw,dy/v_hd_source.zw);\n"
++    "  return hd_grad(t,dx/v_hd_source.zw,dy/v_hd_source.zw);\n"
+     "}\n"
+     /* [video] texture_lod: mip-level emulation for CLUT/15-bit pages, which
+      * have no GL mip chain (they are decoded per fetch from raw VRAM). The
+@@ -2321,7 +2540,7 @@ static const char *TEX_FS =
+     "     * filtered, so a footprint over several replacement texels takes up\n"
+     "     * to 4x4 nearest taps, each resolved, and averages the opaque ones;\n"
+     "     * under half coverage is cutout, as for any PS1 texel. */\n"
+-    "    vec2 hs=vec2(textureSize(u_hd_texture,0))/v_hd_source.zw;\n"
++    "    vec2 hs=vec2(hd_size())/v_hd_source.zw;\n"
+     "    vec2 fx=abs(dx)*hs, fy=abs(dy)*hs;\n"
+     "    int n=clamp(int(ceil(max(max(fx.x+fy.x,fx.y+fy.y),1.0))),1,4);\n"
+     "    vec3 sum=vec3(0.0); int hit=0; stp=0;\n"
+@@ -2413,7 +2632,21 @@ static const char *TEX_FS =
+     "  if (u_semipass == 1 && stp == 1) discard;\n"
+     "  if (u_semipass == 2 && stp == 0) discard;\n"
+     "  if (v_raw == 0) rgb = clamp(rgb * (v_cp != 0 ? v_col_p : v_col.rgb) * (255.0 / 128.0), 0.0, 1.0);\n"
+-    "  rgb = psx_dither(rgb, v_npos, v_dith);\n"
++    "  bool wire = u_wire.x > 0.5 && v_b3d > 0.999, lit = v_lit != 0 && u_pb0.x > 0.5 && !(wire && u_wire.x < 1.5);\n"
++    "  if (lit) {\n"
++    "    vec4 m=vec4(0.5,0.5,0.65,0.0), e=vec4(0.0,0.0,0.0,1.0);\n"
++    "    if (v_hd_mode != 0) {\n"
++    "      vec2 sz=vec2(hd_size())*0.5;\n"
++    "      vec2 lo=(vec2(v_limits.xy)-v_hd_source.xy)/v_hd_source.zw+0.5/sz, hi=(vec2(v_limits.zw)+1.0-v_hd_source.xy)/v_hd_source.zw-0.5/sz;\n"
++    "      vec2 t=clamp((uv0-v_hd_source.xy)/v_hd_source.zw,lo,max(lo,hi)), gx=dx0/v_hd_source.zw, gy=dy0/v_hd_source.zw;\n"
++    "      m=mat_grad(vec3(t,0.0),gx,gy); e=mat_grad(vec3(t,1.0),gx,gy);\n"
++    "    }\n"
++    "    /* Flames and beams are added to the picture: they are light, not a surface. */\n"
++    "    if ((v_semi == 2 || v_semi == 4) && stp == 1) rgb = pbr_enc(rgb*(0.8+0.35*u_pb0.y));\n"
++    "    else rgb = pbr_enc(pbr_shade(rgb, m, e, v_nrm, v_tan, v_tsgn, vec3(v_ray,1.0), (v_lit & 2) != 0 ? 1.0 : 0.0));\n"
++    "  }\n"
++    "  if (wire) { float e = wire_edge(); if (v_semi != 0 && stp == 1 && e < 0.02) discard; rgb = wire_color(rgb, e); }\n"
++    "  else rgb = psx_dither(rgb, v_npos, lit ? 0 : v_dith);\n"
+     "  float dst_factor = 0.0;\n"
+     "  if (u_semimode == 4 && v_semi != 0 && stp != 0) {\n"
+     "    dst_factor = v_semi == 1 ? 0.5 : 1.0;\n"
+@@ -2651,7 +2884,10 @@ static float pgxp_depth_tol(void) {
+ static void depth_apply_ex(int mode, int tex) {
+     if (mode == 0) return;
+     glEnable(GL_DEPTH_TEST);
+-    if (mode == 2) {
++    if (mode == 3) {            /* recorded depth: always drawn, always written */
++        glDepthMask(GL_TRUE);
++        glDepthFunc(GL_ALWAYS);
++    } else if (mode == 2) {
+         glDepthMask(GL_TRUE);
+         glDepthFunc(GL_ALWAYS);
+         glDisable(GL_STENCIL_TEST);
+@@ -3616,12 +3852,13 @@ int  gl_renderer_get_wide_fast(void) { return s_wide_fast; }
+  * flip between any two primitives. Like their neighbours the setters sync
+  * with a live render thread first (GL_RT_SYNC), so a change never lands in
+  * the middle of a replayed frame; they are safe at session_reboot. */
++static int s_pbr_on;                   /* lit 3D triangles (gl_pbr.inc) */
+ static int s_pgxp_render_wanted = 0;   /* any PGXP renderer feature on */
+ static void pgxp_render_wanted_update(void) {
+     /* Bloom marks PGXP-proven 3D triangles as its sources, so it wants the
+      * per-triangle depth too (it never enables the depth test). */
+     __atomic_store_n(&s_pgxp_render_wanted,
+-                     (s_pgxp_depth || s_pgxp_cpersp || s_pgxp_seam || s_bcls_on) ? 1 : 0,
++                     (s_pgxp_depth || s_pgxp_cpersp || s_pgxp_seam || s_bcls_on || s_pbr_on || s_rec_depth) ? 1 : 0,
+                      __ATOMIC_RELEASE);
+ }
+ int gl_renderer_pgxp_render_wanted(void) {
+@@ -3756,7 +3993,14 @@ static int   s_tb_depth = 0;                /* PGXP depth mode (batch key) */
+ static int   s_tb_b3d = 0;                  /* bloom on: 3D (bloom source) batch (key) */
+ static int   s_tb_mask = 0, s_tb_filter = 0;
+ static GLuint s_tb_bank_tex;
+-static GLuint s_tb_hd_tex;
++static GLuint s_tb_mat[HD_SLOTS];  /* material arrays of those slots, 0: plain */
++static GLuint s_tb_hd[HD_SLOTS];   /* 0: slot unused */
++static int    s_tb_hd_n;
++/* Slot of a replacement in the open batch, -1 when it is not there. */
++static int tb_hd_slot(GLuint tex) {
++    for (int i = 0; i < s_tb_hd_n; i++) if (s_tb_hd[i] == tex) return i;
++    return -1;
++}
+ 
+ /* A 4x pack of a whole race scene is several hundred textures and several hundred
+  * MiB with mips; a cache smaller than one scene re-uploads (and re-mips) every
+@@ -3776,10 +4020,22 @@ static size_t hd_gl_cache_budget(void) {
+     return budget;
+ }
+ #define HD_GL_CACHE_BUDGET hd_gl_cache_budget()
++/* Physically based lighting (gl_pbr.inc, further down). */
++static int    s_pbr_on;
++static GLuint pbr_build_material(GLuint tex, const GpuHdTextureImage *im, int kart);
++static GLuint pbr_plain_material(void);
++static void   pbr_apply_uniforms(void);
++static void   wire_apply_uniforms(void);
++static void   pbr_lookup_uniforms(void);
++static void   pbr_finish_batch(float *v, int nverts);
++static void   pbr_triangle(float *t0, int first, const float z[3], int kart);
++static GLuint s_mat_none;
++
+ typedef struct HdGlTexture {
+     uint64_t generation, key;
+     uint64_t last_use;
+     GLuint texture;
++    GLuint material;         /* array: normal+roughness+metallic, emissive+occlusion */
+     size_t bytes;
+     uint32_t width, height;
+ } HdGlTexture;
+@@ -3809,14 +4065,18 @@ void gl_renderer_clear_hd_texture_cache(void) {
+     /* Pack (re)configuration: the render thread must be idle before the
+      * session and its replacement textures change. */
+     GL_RT_SYNC("clear_hd_texture_cache");
++    hd_memo_forget();
+     flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
+     for (int i = 0; i < HD_GL_CACHE_CAP; ++i) {
+         if (s_ctx && s_hd_gl_cache[i].texture)
++        {
+             glDeleteTextures(1, &s_hd_gl_cache[i].texture);
++            if (s_hd_gl_cache[i].material) glDeleteTextures(1, &s_hd_gl_cache[i].material);
++        }
+     }
+     memset(s_hd_gl_cache, 0, sizeof(s_hd_gl_cache));
+     memset(s_hd_gl_hint, 0, sizeof(s_hd_gl_hint));
+-    s_hd_gl_cache_bytes = 0; s_tb_hd_tex = 0;
++    s_hd_gl_cache_bytes = 0; s_tb_hd_n = 0; memset(s_tb_hd, 0, sizeof(s_tb_hd)); memset(s_tb_mat, 0, sizeof(s_tb_mat));
+ }
+ int gl_renderer_hd_texture_cached(uint64_t key, uint64_t generation,
+                                  uint32_t* width, uint32_t* height) {
+@@ -3847,6 +4107,7 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
+         flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
+         HdGlTexture* victim = &s_hd_gl_cache[oldest];
+         glDeleteTextures(1, &victim->texture);
++        if (victim->material) glDeleteTextures(1, &victim->material);
+         gpu_hd_textures_note_gl_cache(1);
+         s_hd_gl_cache_bytes -= victim->bytes;
+         memset(victim, 0, sizeof(*victim)); free_slot = oldest;
+@@ -3876,12 +4137,98 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
+     texture->key = image->cache_key; texture->generation = image->generation;
+     texture->last_use = ++s_hd_gl_cache_clock;
+     s_hd_gl_hint[hd_gl_hint_of(texture->key, texture->generation)] = (int16_t)(free_slot + 1);
+-    texture->bytes = bytes; s_hd_gl_cache_bytes += bytes;
++    texture->bytes = bytes; s_hd_gl_cache_bytes += bytes; texture->material = 0;
+     texture->width = image->width; texture->height = image->height;
+     gpu_hd_textures_note_gl_cache(0);
+     return texture->texture;
+ }
+ 
++/* The material of a cached replacement, made the first time a lit triangle uses
++ * it. The caller just looked `image` up, so the slot is there. */
++static GLuint hd_gl_material(const GpuHdTextureImage *image, int kart) {
++    const int i = hd_gl_find(image->cache_key, image->generation);
++    if (i < 0) return 0;
++    HdGlTexture *t = &s_hd_gl_cache[i];
++    if (!t->material) {
++        p_glActiveTexture(PSXGL_TEXTURE0 + 2);
++        t->material = pbr_build_material(t->texture, image, kart);
++        p_glActiveTexture(PSXGL_TEXTURE0);
++        const size_t extra = t->bytes / 2u;
++        t->bytes += extra; s_hd_gl_cache_bytes += extra;
++    }
++    return t->material;
++}
++
++/* A replacement lookup depends on the texture page, palette, coordinate bounds
++ * and window of a triangle, and on what is resident in VRAM. A race asks it
++ * thousands of times per picture for a few hundred different answers, so keep
++ * them until residency changes (an upload, a copy, a draw over a tracked upload,
++ * a pack change). A lookup without an answer is asked again in the
++ * next picture: its image may have been decoded in the meantime. */
++#define HD_MEMO 4096
++typedef struct HdMemo {
++    uint32_t tag, picture;            /* residency epoch; picture of a miss */
++    uint32_t page, clut, lim, window; /* key */
++    int16_t slot;                     /* GL cache slot, -1: nothing found */
++    GpuHdTextureImage image;
++} HdMemo;
++static HdMemo s_hd_memo[HD_MEMO];
++static uint32_t s_hd_memo_epoch = 1, s_hd_memo_picture = 1;
++uint64_t gpu_hd_textures_revision(void);
++static uint64_t s_hd_memo_hits, s_hd_memo_asks;
++static void hd_memo_forget(void) { s_hd_memo_epoch++; }
++static int hd_memo_lookup(uint16_t tp, uint16_t cx, uint16_t cy, const int lim[4], uint32_t window,
++                          int semi, int lit, GpuHdTextureImage *hd, GLuint *tex) {
++    HdMemo *m = NULL;
++    uint32_t page = 0, clut = 0, limits = 0;
++    s_hd_memo_asks++;
++    if (g_psx_mod_hd_memo && !((lim[0] | lim[1] | lim[2] | lim[3]) & ~255)) {
++        page = (uint32_t)tp | (uint32_t)(semi != 0) << 16;
++        clut = (uint32_t)cx | (uint32_t)cy << 16;
++        limits = (uint32_t)lim[0] | (uint32_t)lim[1] << 8 | (uint32_t)lim[2] << 16 | (uint32_t)lim[3] << 24;
++        uint64_t k = ((uint64_t)(page ^ window << 12) << 32 | limits) * 0x9E3779B97F4A7C15ull;
++        k = (k ^ clut) * 0xD6E8FEB86659FD93ull;
++        m = &s_hd_memo[k >> 52];
++        if (m->tag == s_hd_memo_epoch && m->page == page && m->clut == clut && m->lim == limits &&
++            m->window == window) {
++            /* A miss, or a picture composed of parts, may still be waiting for a decode. */
++            const int now = m->picture == s_hd_memo_picture;
++            if (m->slot < 0) {
++                if (now) { s_hd_memo_hits++; return 0; }
++            } else if (now || m->image.alpha_mode != 4) {
++                HdGlTexture *t = &s_hd_gl_cache[m->slot];
++                if (t->texture && t->key == m->image.cache_key && t->generation == m->image.generation &&
++                    (!lit || t->material)) {
++                    t->last_use = ++s_hd_gl_cache_clock;
++                    *hd = m->image; *tex = t->texture;
++                    s_hd_memo_hits++;
++                    return 1;
++                }
++            }
++        }
++    }
++    int found = 0;
++    *tex = 0;
++    if (gpu_hd_textures_acquire_gl_draw(tp, cx, cy, lim, window, semi, hd)) {
++        *tex = hd_gl_texture(hd);
++        if (!*tex) hd->alpha_mode = 0;
++        found = *tex != 0;
++    }
++    if (m) {
++        m->tag = s_hd_memo_epoch; m->picture = s_hd_memo_picture;
++        m->page = page; m->clut = clut; m->lim = limits; m->window = window;
++        m->slot = -1;
++        if (found) {
++            m->slot = (int16_t)hd_gl_find(hd->cache_key, hd->generation);
++            m->image = *hd;
++            /* The GL texture stays; the decoder's pixels and lease are the caller's. */
++            m->image.rgba = NULL; m->image.path = NULL; m->image.lease = NULL;
++        }
++    }
++    return found;
++}
++void gl_renderer_hd_memo_stats(uint64_t *asks, uint64_t *hits) { *asks = s_hd_memo_asks; *hits = s_hd_memo_hits; }
++
+ /* Sampler units are program state, not batch state. This retains the old
+  * per-batch writes for exact-output comparisons. */
+ static int sampler_units_once_on(void) {
+@@ -3892,18 +4239,25 @@ static int sampler_units_once_on(void) {
+     }
+     return enabled;
+ }
+-static void bind_textured_resources(GLuint source, GLuint palette, GLuint hd) {
++static void bind_textured_resources(GLuint source, GLuint palette, const GLuint *hd, const GLuint *mat) {
++    pbr_apply_uniforms();
++    wire_apply_uniforms();
++    const GLuint plain = pbr_plain_material();
+     p_glActiveTexture(PSXGL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, source);
+     p_glActiveTexture(PSXGL_TEXTURE0 + 1);
+     glBindTexture(GL_TEXTURE_2D, palette);
+-    p_glActiveTexture(PSXGL_TEXTURE0 + 2);
+-    glBindTexture(GL_TEXTURE_2D, hd ? hd : s_up_tex);
++    for (int i = 0; i < HD_SLOTS; i++) {
++        p_glActiveTexture(PSXGL_TEXTURE0 + 2 + i);
++        glBindTexture(GL_TEXTURE_2D, hd[i] ? hd[i] : s_up_tex);
++        p_glActiveTexture(PSXGL_TEXTURE0 + 2 + HD_SLOTS + i);
++        glBindTexture(PSXGL_TEXTURE_2D_ARRAY, mat[i] ? mat[i] : plain);
++    }
+     p_glActiveTexture(PSXGL_TEXTURE0);
+     if (!sampler_units_once_on()) {
+         p_glUniform1i(s_uVram, 0);
+         p_glUniform1i(s_uPalette, 1);
+-        p_glUniform1i(s_uHdTexture, 2);
++        for (int i = 0; i < HD_SLOTS; i++) { p_glUniform1i(s_uHdTexture[i], 2 + i); p_glUniform1i(s_uHdMaterial[i], 2 + HD_SLOTS + i); }
+     }
+ }
+ static int   s_tb_twin[4] = {0, 0, 0, 0};
+@@ -3969,6 +4323,7 @@ static GLint s_tex_uBcls = -1, s_geo_uBcls = -1, s_geo_uBadd = -1;
+  * mode-0 batches have no depth test; mode-2 (depth clear) draws mark nothing. */
+ static void bcls_begin(int tex, int additive) {
+     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
++    if (s_rec_depth) glDepthMask(GL_FALSE);   /* the colour pass wrote it */
+     glDisable(GL_BLEND);
+     glEnable(GL_STENCIL_TEST);
+     glStencilMask(0x02);
+@@ -3984,6 +4339,7 @@ static void bcls_pass(int tex, int pass) {
+ static void bcls_end_geo(int semi, int mask, int check) {
+     p_glUniform1i(s_geo_uBcls, 0);
+     p_glUniform1i(s_geo_uBadd, 0);
++    if (s_rec_depth) glDepthMask(GL_TRUE);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     if (semi >= 0) apply_psx_blend(semi); else glDisable(GL_BLEND);
+     mask_stencil_ex(mask, check);
+@@ -4013,10 +4369,29 @@ static int bcls_passes(int semi, int b3d) {
+  * marking passes. GEO semi modes 1 and 3 add. A semi-transparent primitive
+  * does not clear: what shows through it (a lamp under a fog or shade quad)
+  * keeps glowing. */
++/* One draw instead of two or three (battlechase): when every fragment of the
++ * batch gets the same mark, the colour pass writes it together with the mask
++ * bit. Same fragments, same order, same stencil. Mask checking (its stencil
++ * test decides coverage), batches of unknown make and the wireframe view
++ * (whose colour pass discards more) keep the separate passes. */
++static int s_wire_seen;      /* gl_pbr.inc: > 0 while the wireframe view is on */
++static int bcls_merges(int semi, int check, int b3d) {
++    return s_bcls_on && !check && s_wire_seen <= 0 && (semi < 0 ? b3d >= 0 : semi == 4 && b3d == 1);
++}
++static void bcls_merged_stencil(int mask, int mark, int write_mask_bit) {
++    glEnable(GL_STENCIL_TEST);
++    glStencilMask(write_mask_bit ? 0x03 : 0x02);
++    glStencilFunc(GL_ALWAYS, (mask ? 1 : 0) | (mark ? 2 : 0), 0x03);
++    glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
++}
+ #define BCLS_DRAW(semi, dmode, mask, check, b3d, DRAW) do {                    \
++        const int bcls_m_ = (semi) < 0 && (dmode) != 2 &&                      \
++                            bcls_merges((semi), (check), (b3d));               \
++        if (bcls_m_) bcls_merged_stencil((mask), (b3d), 1);                    \
+         if ((dmode) == 2) { glClearDepth(1.0); glClear(GL_DEPTH_BUFFER_BIT); } \
+         else { DRAW; }                                                         \
+-        if (s_bcls_on && (dmode) != 2) {                                       \
++        if (bcls_m_) mask_stencil_ex((mask), (check));                         \
++        else if (s_bcls_on && (dmode) != 2) {                                  \
+             const int bcls_p_ = bcls_passes((semi), (b3d));                   \
+             bcls_begin(0, (semi) == 1 || (semi) == 3);                        \
+             if (bcls_p_ & BCLS_CLEAR) { bcls_pass(0, 2); DRAW; }              \
+@@ -4026,6 +4401,7 @@ static int bcls_passes(int semi, int b3d) {
+     } while (0)
+ 
+ #include "gl_postfx.inc"
++#include "gl_pbr.inc"
+ 
+ /* tb_mask / check are the batch's set-mask and the mask-check state it was
+  * drawn under; track_stencil lets the canonical pass record deferred stencil
+@@ -4033,9 +4409,11 @@ static int bcls_passes(int semi, int b3d) {
+ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+                                int track_stencil, int b3d) {
+     p_glUniform1i(s_uSemimode, semi < 0 ? 0 : semi);
++    const int merged = bcls_merges(semi, check, b3d);
+     if (semi < 0) {
+         glDisable(GL_BLEND);
+-        mask_stencil_ex(tb_mask, check);
++        if (merged) bcls_merged_stencil(tb_mask, b3d, 1);
++        else mask_stencil_ex(tb_mask, check);
+         p_glUniform1i(s_uSemipass, 0);                 /* all texels, one ordered colour pass */
+         glDrawArrays(GL_TRIANGLES, 0, nverts);
+         if (check) {
+@@ -4057,7 +4435,8 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+         glEnable(GL_BLEND);
+         p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+         p_glBlendFuncSeparate(GL_ONE, PSXGL_SRC1_ALPHA, GL_ONE, GL_ZERO);
+-        if (tb_mask) mask_stencil_ex(1, check); else glDisable(GL_STENCIL_TEST);
++        if (merged) bcls_merged_stencil(1, 1, tb_mask);
++        else if (tb_mask) mask_stencil_ex(1, check); else glDisable(GL_STENCIL_TEST);
+         p_glUniform1i(s_uSemipass, 0);
+         glDrawArrays(GL_TRIANGLES, 0, nverts);
+         if (!tb_mask && track_stencil) s_stencil_valid = 0;
+@@ -4071,13 +4450,17 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
+         p_glUniform1i(s_uSemipass, 2);
+         glDrawArrays(GL_TRIANGLES, 0, nverts);
+     }
+-    if (s_bcls_on && !0) {
++    if (merged) {              /* back to the state the branch above ends in */
++        if (semi < 0 || tb_mask) mask_stencil_ex(semi < 0 ? tb_mask : 1, check);
++        else glDisable(GL_STENCIL_TEST);
++    } else if (s_bcls_on) {
+         const int bp = bcls_passes(semi, b3d);
+         bcls_begin(1, 0);
+         if (bp & BCLS_CLEAR) { bcls_pass(1, 2); glDrawArrays(GL_TRIANGLES, 0, nverts); }
+         if (bp & BCLS_SET)   { bcls_pass(1, 1); glDrawArrays(GL_TRIANGLES, 0, nverts); }
+         /* Back to the state the branch above ended in. */
+         p_glUniform1i(s_tex_uBcls, 0);
++        if (s_rec_depth) glDepthMask(GL_TRUE);
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         if (semi < 0) {
+             glDisable(GL_BLEND);
+@@ -4167,7 +4550,7 @@ typedef struct {
+     uint8_t mask;            /* tex: batch set-mask; geo: stencil write value */
+     uint8_t check;           /* mask-check state at draw time */
+     GLuint  tex;             /* sampled texture (bank or raw mirror) */
+-    GLuint  palette, hd_tex;
++    GLuint  palette, hd_tex[HD_SLOTS], hd_mat[HD_SLOTS];
+     int     ax0, ay0, ax1, ay1;  /* draw area, inclusive */
+     size_t  vfirst;          /* float offset into s_hq_v */
+     int     vcount;          /* vertices */
+@@ -4176,6 +4559,8 @@ typedef struct {
+     float   wscale, wcenter; /* its backdrop stretch (wide_bd_scale) */
+     int     wsx, wsy, wsw, wsh;  /* its wide-surface scissor (native px) */
+     uint8_t depth;           /* PGXP depth mode (depth_apply) */
++    int8_t  b3d;             /* bloom source kind (bcls_passes) */
++    uint8_t edge;            /* only the reveal margins show (centre is blitted) */
+ } HiCmd;
+ static int s_hq_depth_cur = 0;   /* depth mode of the batch being queued */
+ static HiCmd  *s_hq = NULL;
+@@ -4184,7 +4569,10 @@ static float  *s_hq_v = NULL;
+ static size_t  s_hq_vn = 0, s_hq_vcap = 0;
+ static uint64_t s_hq_flushes = 0, s_hq_cmds = 0;
+ 
+-static HiCmd *hiw_enqueue(int kind, const float *verts, int nverts, int stride) {
++/* native_w > 0: a native-wide mirror whose centre the present overwrites with
++ * the canonical frame. Only the triangles that reach a margin are queued (the
++ * per-batch test of mirror_x_center_only, per triangle). */
++static HiCmd *hiw_enqueue(int kind, const float *verts, int nverts, int stride, int base, int native_w) {
+     size_t nf = (size_t)nverts * (size_t)stride;
+     if (s_hq_n == s_hq_cap) {
+         int cap = s_hq_cap ? s_hq_cap * 2 : 256;
+@@ -4204,7 +4592,21 @@ static HiCmd *hiw_enqueue(int kind, const float *verts, int nverts, int stride)
+     c->kind = (uint8_t)kind;
+     c->vfirst = s_hq_vn;
+     c->vcount = nverts;
+-    memcpy(s_hq_v + s_hq_vn, verts, nf * sizeof(float));
++    c->b3d = -1;
++    if (native_w > 0) {
++        float *out = s_hq_v + s_hq_vn;
++        const float lo = (float)base, hi = (float)(base + native_w - 1);
++        int kept = 0;
++        for (int i = 0; i + 3 <= nverts; i += 3) {
++            const float *t = verts + (size_t)i * (size_t)stride;
++            const float a = t[0], b = t[stride], d = t[2 * stride];
++            if (a >= lo && b >= lo && d >= lo && a <= hi && b <= hi && d <= hi) continue;
++            memcpy(out + (size_t)kept * (size_t)stride, t, 3u * (size_t)stride * sizeof(float));
++            kept += 3;
++        }
++        c->vcount = kept;
++        nf = (size_t)kept * (size_t)stride;
++    } else memcpy(s_hq_v + s_hq_vn, verts, nf * sizeof(float));
+     s_hq_vn += nf;
+     c->check = (uint8_t)s_mask_check;
+     c->depth = (uint8_t)s_hq_depth_cur;
+@@ -4235,6 +4637,16 @@ static int wide_queue_live(void) {
+     return s_wide_queue && !s_hiw && g_wide_cur && s_ws_ablate == 0;
+ }
+ static void wide_band_rows(int *sy, int *sh);
++/* The canonical width when the mirror only has to produce the margins (the
++ * centre is authoritatively blitted at present), else 0. The windowed surface
++ * reads the whole entry, and a stretched backdrop moves its vertices. */
++static int hiw_edge_width(int wq, int gate) {
++    float sc, ce;
++    const int native_w = g_wide_w - 2 * g_wide_off;
++    if (!wq || s_hiw || native_w <= 0 || g_wide_off <= 0 || !wide_center_is_canonical()) return 0;
++    wide_bd_scale(gate, &sc, &ce);
++    return sc == 1.0f ? native_w : 0;
++}
+ static void hiw_wide_set(HiCmd *c, int gate) {
+     c->wfbo = g_wide_cur;
+     c->wdx = wide_dx();
+@@ -4265,25 +4677,29 @@ static void hiw_wide_set(HiCmd *c, int gate) {
+ static int hiw_enqueue_tex(int nverts, int semi, int mirror, int gate) {
+     int wq = hiw_wide_queue_ok(mirror);
+     if (!wq && !hiw_area_touches()) return 0;
+-    HiCmd *c = hiw_enqueue(HQ_TEX, s_tb, nverts, TEXV);
++    const int edge = hiw_edge_width(wq, gate);
++    HiCmd *c = hiw_enqueue(HQ_TEX, s_tb, nverts, TEXV, g_wide_cur_base, edge);
+     if (!c) { hiw_flush_queue(); return 0; }
+     c->semi = (int8_t)semi;
+     c->mask = (uint8_t)s_tb_mask;
++    c->b3d = (int8_t)(s_bcls_on ? s_tb_b3d : -1); c->edge = edge > 0;
+     c->tex = s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex;
+     c->palette = s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex;
+-    c->hd_tex = s_tb_hd_tex;
++    memcpy(c->hd_tex, s_tb_hd, sizeof(c->hd_tex)); memcpy(c->hd_mat, s_tb_mat, sizeof(c->hd_mat));
+     if (wq) hiw_wide_set(c, gate);
+     return wq;
+ }
+ 
+ static int hiw_enqueue_geo(const float *verts, int nverts, int semi, int mask,
+-                           int mirror, int gate) {
++                           int mirror, int gate, int b3d) {
+     int wq = hiw_wide_queue_ok(mirror);
+     if (!wq && !hiw_area_touches()) return 0;
+-    HiCmd *c = hiw_enqueue(HQ_GEO, verts, nverts, 6);
++    const int edge = hiw_edge_width(wq, gate);
++    HiCmd *c = hiw_enqueue(HQ_GEO, verts, nverts, 6, g_wide_cur_base, edge);
+     if (!c) { hiw_flush_queue(); return 0; }
+     c->semi = (int8_t)semi;
+     c->mask = (uint8_t)(mask ? 1 : 0);
++    c->b3d = (int8_t)(s_bcls_on ? b3d : -1); c->edge = edge > 0;
+     if (wq) hiw_wide_set(c, gate);
+     return wq;
+ }
+@@ -4296,7 +4712,7 @@ static void hiw_replay_wide(void) {
+     GLuint bound = 0;
+     for (int i = 0; i < s_hq_n; i++) {
+         const HiCmd *c = &s_hq[i];
+-        if (!c->wfbo) continue;
++        if (!c->wfbo || c->vcount <= 0) continue;
+         if (!any) { gl_perf_mirror_begin(); any = 1; }
+         if (c->wfbo != bound) {
+             p_glBindFramebuffer(PSXGL_FRAMEBUFFER, c->wfbo);
+@@ -4316,7 +4732,14 @@ static void hiw_replay_wide(void) {
+             bound = c->wfbo;
+             cur = 0;
+         }
+-        glScissor(c->wsx * S, c->wsy * S, c->wsw * S, c->wsh * S);
++        /* The two margins one after the other; without `edge` the whole width once. */
++        int sx[2] = { c->wsx, 0 }, sw[2] = { c->wsw, 0 };
++        const int sides = c->edge ? 2 : 1;
++        if (c->edge) {
++            const int end = c->wsx + c->wsw, right = g_wide_w - g_wide_off;
++            sw[0] = (end < g_wide_off ? end : g_wide_off) - c->wsx;
++            sx[1] = c->wsx > right ? c->wsx : right; sw[1] = end - sx[1];
++        }
+         if (c->kind == HQ_TEX) {
+             if (cur != HQ_TEX) {
+                 p_glUseProgram(s_tex_prog);
+@@ -4327,13 +4750,17 @@ static void hiw_replay_wide(void) {
+             p_glUniform1f(s_tex_uXoff, (float)c->wdx);
+             p_glUniform1f(s_tex_uXscale, c->wscale);
+             p_glUniform1f(s_tex_uXcenter, c->wcenter);
+-            bind_textured_resources(c->tex, c->palette, c->hd_tex);
++            bind_textured_resources(c->tex, c->palette, c->hd_tex, c->hd_mat);
+             p_glUniform1i(s_uMaskset, c->mask);
+             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+-            depth_apply_ex(c->depth, 1);
+-            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1);
+-            depth_restore_ex(c->depth, 1, c->vcount);
++            for (int k = 0; k < sides; k++) {
++                if (sw[k] <= 0) continue;
++                glScissor(sx[k] * S, c->wsy * S, sw[k] * S, c->wsh * S);
++                depth_apply_ex(c->depth, 1);
++                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, c->b3d);
++                depth_restore_ex(c->depth, 1, c->vcount);
++            }
+         } else {
+             if (cur != HQ_GEO) {
+                 p_glUseProgram(s_geo_prog);
+@@ -4344,13 +4771,17 @@ static void hiw_replay_wide(void) {
+             p_glUniform1f(s_geo_uXoff, (float)c->wdx);
+             p_glUniform1f(s_geo_uXscale, c->wscale);
+             p_glUniform1f(s_geo_uXcenter, c->wcenter);
+-            if (c->semi >= 0) apply_psx_blend(c->semi); else glDisable(GL_BLEND);
+-            mask_stencil_ex(c->mask, c->check);
+             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * 6 * sizeof(float)),
+                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+-            depth_apply_ex(c->depth, 0);
+-            BCLS_DRAW(c->semi, c->depth, c->mask, c->check, -1, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
+-            depth_restore_ex(c->depth, 0, c->vcount);
++            for (int k = 0; k < sides; k++) {
++                if (sw[k] <= 0) continue;
++                glScissor(sx[k] * S, c->wsy * S, sw[k] * S, c->wsh * S);
++                if (c->semi >= 0) apply_psx_blend(c->semi); else glDisable(GL_BLEND);
++                mask_stencil_ex(c->mask, c->check);
++                depth_apply_ex(c->depth, 0);
++                BCLS_DRAW(c->semi, c->depth, c->mask, c->check, c->b3d, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
++                depth_restore_ex(c->depth, 0, c->vcount);
++            }
+         }
+     }
+     if (!any) return;
+@@ -4411,7 +4842,7 @@ static void hiw_flush_queue(void) {
+                     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+                     cur = HQ_TEX;
+                 }
+-                bind_textured_resources(c->tex, c->palette, c->hd_tex);
++                bind_textured_resources(c->tex, c->palette, c->hd_tex, c->hd_mat);
+                 p_glUniform1i(s_uMaskset, c->mask);
+                 p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
+                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
+@@ -4466,11 +4897,12 @@ static void flush_tex_batch_impl(void) {
+     s_tb_n = 0;                             /* clear first: re-entrancy safe */
+     double cw_t0 = cw_ms();
+     s_cw_batches++; s_batch_total++; s_cw_flush_depth++;
++    pbr_finish_batch(s_tb, nverts);
+ 
+     hr_begin(1);
+     p_glUseProgram(s_tex_prog);
+     bind_textured_resources(s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex,
+-        s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd_tex);
++        s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd, s_tb_mat);
+     p_glUniform1i(s_uMaskset, s_tb_mask);
+     p_glBindVertexArray(s_tex_vao);
+     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
+@@ -4629,7 +5061,7 @@ static void flush_flat_batch_impl(void) {
+     }
+     s_hq_depth_cur = dmode;
+     if ((hiw_on() || (mirror && fmode == GL_TRIANGLES && wide_queue_live())) &&
+-        hiw_enqueue_geo(s_fb, nverts, semi, mask, mirror, s_fb_gate)) mirror = 0;
++        hiw_enqueue_geo(s_fb, nverts, semi, mask, mirror, s_fb_gate, b3d)) mirror = 0;
+     s_hq_depth_cur = 0;
+ 
+     if (mirror) {
+@@ -4722,7 +5154,13 @@ static void pgxp_tri_log_tri(char kind, int dmode, int semi, const float *v, int
+  * (the lane dash cut off at the bottom of the screen), and painter order is
+  * what the game was built for. PSX_PGXP_DEPTH_NEAR tunes it (0 = off). */
+ static float s_pgxp_depth_near = -1.0f;
+-static int pgxp_tri_depth_mode(int semi) {
++static int pgxp_tri_depth_mode(int semi, int textured) {
++    if (!s_pgxp_depth && s_rec_depth) {
++        /* See-through 3D keeps the depth under it. See-through pictures without
++         * depth are mostly HUD and count as such; flat 2D fades do not. */
++        if (pgxp_tri_is_3d()) return semi < 0 ? 3 : 0;
++        return semi < 0 || textured ? 3 : 0;
++    }
+     if (!(s_pgxp_depth && semi < 0 && pgxp_tri_is_3d())) return 0;
+     if (s_pgxp_depth_near < 0.0f) {
+         const char *e = getenv("PSX_PGXP_DEPTH_NEAR");
+@@ -4779,7 +5217,51 @@ static void depth_clear_now(void) {
+  * the last one (a new frame buffer) or after a fill, and, like DuckStation's
+  * PGXP depth clear threshold, when the average SZ jumps back by the
+  * threshold or more (the game started a new 3D pass over the same area). */
+-static void depth_before_tri(void) {
++static void depth_record_clear(void) {
++    if (!pgxp_tri_is_3d()) return;
++    RecArea *slot = NULL; int nested = 0;
++    for (int i = 0; i < 8; i++) {
++        RecArea *a = &s_rec_area[i];
++        if (!a->fresh) continue;
++        if (a->x1 == s_area_x1 && a->y1 == s_area_y1 && a->x2 == s_area_x2 && a->y2 == s_area_y2) return;
++        /* An area around one that this frame already drew (the HUD over all
++         * the views) adds to it. */
++        if (a->x1 >= s_area_x1 && a->y1 >= s_area_y1 && a->x2 <= s_area_x2 && a->y2 <= s_area_y2) nested = 1;
++    }
++    for (int i = 0; i < 8 && !slot; i++) if (!s_rec_area[i].fresh) slot = &s_rec_area[i];
++    if (!slot) { slot = &s_rec_area[s_rec_next]; s_rec_next = (s_rec_next + 1) & 7; }
++    const RecArea now = { s_area_x1, s_area_y1, s_area_x2, s_area_y2, 1 };
++    *slot = now;
++    /* The first 3D of a frame clears all of the picture, so a strip the game
++     * never draws in (black bars) cannot keep the depth of an older scene. */
++    for (int i = 0; i < 4; i++) {
++        RecArea *v = &s_rec_shown[i];
++        if (!v->fresh || now.x1 < v->x1 || now.y1 < v->y1 || now.x2 > v->x2 || now.y2 > v->y2) continue;
++        v->fresh = 0;
++        flush_flat_batch(); flush_tex_batch();      /* they belong to the area as it is */
++        s_area_x1 = v->x1; s_area_y1 = v->y1; s_area_x2 = v->x2; s_area_y2 = v->y2;
++        depth_clear_now();
++        s_area_x1 = now.x1; s_area_y1 = now.y1; s_area_x2 = now.x2; s_area_y2 = now.y2;
++        return;
++    }
++    if (!nested) depth_clear_now();
++}
++/* This rect (native VRAM px) is on screen: whatever draws there next starts a
++ * new frame. The buffer the game is still drawing keeps its depth. */
++static void depth_record_shown(int x, int y, int w, int h) {
++    for (int i = 0; i < 8; i++) {
++        RecArea *a = &s_rec_area[i];
++        if (a->x1 < x + w && a->x2 >= x && a->y1 < y + h && a->y2 >= y) a->fresh = 0;
++    }
++    const RecArea v = { x, y, x + w - 1, y + h - 1, 1 };
++    for (int i = 0; i < 4; i++)
++        if (s_rec_shown[i].x1 == v.x1 && s_rec_shown[i].y1 == v.y1 && s_rec_shown[i].x2 == v.x2 && s_rec_shown[i].y2 == v.y2) {
++            s_rec_shown[i].fresh = 1; return;
++        }
++    s_rec_shown[s_rec_shown_next] = v; s_rec_shown_next = (s_rec_shown_next + 1) & 3;
++}
++static void depth_before_tri(int mode) {
++    if (mode == 3) { depth_record_clear(); return; }
+     const float avg = (s_pz[0] + s_pz[1] + s_pz[2]) * (1.0f / 3.0f);
+     if (s_depth_used && s_pgxp_depth_threshold > 0.0f &&
+         avg - s_depth_last_avg >= s_pgxp_depth_threshold)
+@@ -5031,7 +5513,7 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
+         }
+         if ((hiw_on() || (mirror && draw_mode == GL_TRIANGLES && wide_queue_live())) &&
+             hiw_enqueue_geo(draw_mode == GL_TRIANGLES && is_line ? quad : verts,
+-                            draw_n, semi, s_mask_set, mirror, bd_prim_gate(xs, n, 0)))
++                            draw_n, semi, s_mask_set, mirror, bd_prim_gate(xs, n, 0), -1))
+             mirror = 0;
+         if (mirror) {
+             int dx = wide_dx();
+@@ -5049,8 +5531,8 @@ static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
+     }
+ 
+     int gate = bd_prim_gate(xs, n, 0);
+-    const int dmode = n == 3 ? pgxp_tri_depth_mode(semi) : 0;
+-    if (dmode) depth_before_tri();
++    const int dmode = n == 3 ? pgxp_tri_depth_mode(semi, 0) : 0;
++    if (dmode) depth_before_tri(dmode);
+     /* Bloom on: 3D sources and the rest never share a batch (BCLS_DRAW). */
+     const int b3d = s_bcls_on && n == 3 && pgxp_tri_is_3d();
+     if (s_fb_n > 0 && (s_fb_mode != GL_TRIANGLES || s_fb_semi != semi ||
+@@ -5171,15 +5653,16 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+     else if (s_selected_bank_live_clut)
+         flush_pack_if_sampling(-1, 0, depth, clut_x, clut_y);
+     GpuHdTextureImage hd = {0};
+-    GLuint hd_tex = 0;
++    GLuint hd_tex = 0, hd_mat = 0;
++    /* Race and garage karts sample page row 0, columns 5..9; circuits row 1. */
++    const int lit = s_pbr_on && pgxp_tri_is_3d();
++    const int kart = base_y < 256 && base_x >= 320 && base_x < 640;
+     if (s_hd_native_authority && !s_selected_bank_tex) {
+         uint32_t window = (uint32_t)(s_tw_mask_x | (s_tw_mask_y << 5) |
+                                     (s_tw_off_x << 10) | (s_tw_off_y << 15));
+-        if (gpu_hd_textures_acquire_gl_draw(texpage, clut_x, clut_y, lim, window,
+-                                        semi >= 0, &hd)) {
+-            hd_tex = hd_gl_texture(&hd);
+-            if (!hd_tex) hd.alpha_mode = 0;
+-            else gpu_hd_textures_note_applied();
++        if (hd_memo_lookup(texpage, clut_x, clut_y, lim, window, semi >= 0, lit, &hd, &hd_tex)) {
++            gpu_hd_textures_note_applied();
++            if (lit) hd_mat = hd_gl_material(&hd, kart);
+         }
+     }
+     mark_prim_dirty(xs, ys, 3, 1 /* textured */);
+@@ -5200,11 +5683,11 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+             mod_texture_bank_batchable(s_selected_bank_tex != 0, s_mask_check, semi));
+         const int batch_semi = batch_class.key;
+         const int isolate = batch_class.isolate;
+-        const int tdmode = pgxp_tri_depth_mode(semi);
+-        if (tdmode) depth_before_tri();
++        const int tdmode = pgxp_tri_depth_mode(semi, 1);
++        if (tdmode) depth_before_tri(tdmode);
+         int reason = -1;
+         if (s_tb_n > 0) {
+-            if (s_tb_bank_tex != s_selected_bank_tex || s_tb_bank_live_clut != s_selected_bank_live_clut || s_tb_hd_tex != hd_tex) reason = 0;
++            if (s_tb_bank_tex != s_selected_bank_tex || s_tb_bank_live_clut != s_selected_bank_live_clut || (hd_tex && s_tb_hd_n == HD_SLOTS && tb_hd_slot(hd_tex) < 0)) reason = 0;
+             else if (isolate) reason = 0;
+             else if (batch_semi != s_tb_semi) reason = 1;
+             else if (s_mask_set != s_tb_mask) reason = 2;
+@@ -5232,9 +5715,12 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+             s_tb_b3d = s_bcls_on && pgxp_tri_is_3d();
+             s_tb_bank_tex = s_selected_bank_tex;
+             s_tb_bank_live_clut = s_selected_bank_live_clut;
+-            s_tb_hd_tex = hd_tex;
++            s_tb_hd_n = 0; memset(s_tb_hd, 0, sizeof(s_tb_hd)); memset(s_tb_mat, 0, sizeof(s_tb_mat));
+             s_tb_twin[0] = twx; s_tb_twin[1] = twy; s_tb_twin[2] = tox; s_tb_twin[3] = toy;
+         }
++        int hd_slot = 0;
++        if (hd_tex && (hd_slot = tb_hd_slot(hd_tex)) < 0) { hd_slot = s_tb_hd_n; s_tb_hd[s_tb_hd_n++] = hd_tex; }
++        if (hd_mat) s_tb_mat[hd_slot] = hd_mat;
+         /* The prim's window, exact as a float (20 bits). */
+         float twin = (float)(twx | (twy << 5) | (tox << 10) | (toy << 15));
+         float *vp = &s_tb[s_tb_n * TEXV];
+@@ -5255,12 +5741,14 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
+             vp[20] = twin;                                          /* a_twin   */
+             vp[21] = (float)hd.origin_u; vp[22] = (float)hd.origin_v;
+             vp[23] = (float)hd.source_width; vp[24] = (float)hd.source_height;
+-            vp[25] = (float)hd.alpha_mode;
++            vp[25] = (float)(hd.alpha_mode + 8 * hd_slot);
+             vp[26] = (float)filter; /* per-primitive filter */
++            memset(vp + 27, 0, 8 * sizeof(float));
+         }
+         if (pgxp_tri_is_3d()) {
+             float *t0 = &s_tb[s_tb_n * TEXV];
+             float z[3] = { s_pz[0], s_pz[1], s_pz[2] };
++            if (lit) pbr_triangle(t0, s_tb_n, z, kart);   /* before the seams grow */
+             if (tdmode == 1 && s_pgxp_seam) {   /* depth-tested only (gpu_geometry) */
+                 float x[3], y[3], B[3][3];
+                 for (int i = 0; i < 3; i++) { x[i] = t0[i * TEXV]; y[i] = t0[i * TEXV + 1]; }
+@@ -5672,6 +6160,13 @@ static int cpu_raster_required(void) {
+     return !s_raster_ok || s_depth24_skip_up ||
+            ((s_cpu_auth_dual || s_hd_native_authority) && !s_pass_active && !0);
+ }
++/* As above for one triangle, rectangle or line: see g_psx_mod_skip_native.
++ * Fills, copies and uploads always reach the native copy. */
++static int cpu_prim_required(void) {
++    if (g_psx_mod_skip_native && s_hd_native_authority && s_raster_ok && !s_cpu_auth_dual &&
++        !s_depth24_skip_up && s_area_x2 < 320 && s_area_y2 < 480) return 0;
++    return cpu_raster_required();
++}
+ /* Bracket each authoritative draw so a later netplay/session policy change
+  * cannot accidentally disable the faithful floor for HD replacement mode. */
+ static int native_draw_begin(void) {
+@@ -5694,6 +6189,7 @@ int gl_renderer_projective_supported(void) {
+ void gl_renderer_draw_projected_triangle(const PSXProjectedVertex vertices[3],
+     uint16_t texpage, uint16_t cx, uint16_t cy, int raw, int semi, int perspective) {
+     if (rth_record_mode()) {
++        rth_flush_overrides();
+         uint8_t *p = (uint8_t *)rt_cmd_begin(RTH_PROJ_TRI, rth_prim_flags(),
+                                              3u * sizeof(PSXProjectedVertex) + 24u);
+         if (p) {
+@@ -5738,7 +6234,7 @@ void gl_renderer_draw_projected_triangle(const PSXProjectedVertex vertices[3],
+ }
+ 
+ static void glb_draw_flat_triangle(int x0,int y0,int x1,int y1,int x2,int y2,uint16_t col) {
+-    if (cpu_raster_required()) {
++    if (cpu_prim_required()) {
+         int faithful = native_draw_begin();
+         sw_draw_flat_triangle(x0,y0,x1,y1,x2,y2,col);
+         native_draw_end(faithful);
+@@ -5748,7 +6244,7 @@ static void glb_draw_flat_triangle(int x0,int y0,int x1,int y1,int x2,int y2,uin
+     precise_consumed();
+ }
+ static void glb_draw_gouraud_triangle(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1,int x2,int y2,uint16_t c2) {
+-    if (cpu_raster_required()) {
++    if (cpu_prim_required()) {
+         int faithful = native_draw_begin();
+         sw_draw_gouraud_triangle(x0,y0,c0,x1,y1,c1,x2,y2,c2);
+         native_draw_end(faithful);
+@@ -5781,7 +6277,7 @@ static void glb_copy_rect(int sx,int sy,int dx,int dy,int w,int h){
+     gpu_copy_rect(sx,sy,dx,dy,w,h);
+ }
+ static void glb_draw_textured_triangle(int x0,int y0,int u0,int v0,int x1,int y1,int u1,int v1,int x2,int y2,int u2,int v2,uint16_t cx,uint16_t cy,uint16_t tp){
+-    const int native_required = cpu_raster_required();
++    const int native_required = cpu_prim_required();
+     if (native_required && !s_hd_native_authority)
+         sw_draw_textured_triangle(x0,y0,u0,v0,x1,y1,u1,v1,x2,y2,u2,v2,cx,cy,tp);
+     if (s_raster_ok) {
+@@ -5798,7 +6294,7 @@ static void glb_draw_textured_triangle(int x0,int y0,int u0,int v0,int x1,int y1
+     precise_consumed();
+ }
+ static void glb_draw_shaded_textured_triangle(int x0,int y0,int u0,int v0,uint32_t c0,int x1,int y1,int u1,int v1,uint32_t c1,int x2,int y2,int u2,int v2,uint32_t c2,uint16_t cx,uint16_t cy,uint16_t tp,int raw){
+-    const int native_required = cpu_raster_required();
++    const int native_required = cpu_prim_required();
+     if (native_required && !s_hd_native_authority)
+         sw_draw_shaded_textured_triangle(x0,y0,u0,v0,c0,x1,y1,u1,v1,c1,x2,y2,u2,v2,c2,cx,cy,tp,raw);
+     if (s_raster_ok) {
+@@ -5815,7 +6311,7 @@ static void glb_draw_shaded_textured_triangle(int x0,int y0,int u0,int v0,uint32
+     precise_consumed();
+ }
+ static void glb_draw_flat_rect(int x,int y,int w,int h,uint16_t c){
+-    if (cpu_raster_required()) {
++    if (cpu_prim_required()) {
+         int faithful = native_draw_begin();
+         sw_draw_flat_rect(x,y,w,h,c);
+         native_draw_end(faithful);
+@@ -5824,7 +6320,7 @@ static void glb_draw_flat_rect(int x,int y,int w,int h,uint16_t c){
+     gpu_flat_rect(x,y,w,h,c, s_semi_en?s_semi_mode:-1);
+ }
+ static void glb_draw_textured_rect(int x,int y,int w,int h,int u,int v,uint16_t cx,uint16_t cy,uint16_t tp){
+-    const int native_required = cpu_raster_required();
++    const int native_required = cpu_prim_required();
+     if (native_required && !s_hd_native_authority)
+         sw_draw_textured_rect(x,y,w,h,u,v,cx,cy,tp);
+     if (s_raster_ok)
+@@ -5836,7 +6332,7 @@ static void glb_draw_textured_rect(int x,int y,int w,int h,int u,int v,uint16_t
+     }
+ }
+ static void glb_draw_textured_rect_scaled(int x,int y,int w,int h,int u0,int v0,int u1,int v1,uint16_t cx,uint16_t cy,uint16_t tp){
+-    const int native_required = cpu_raster_required();
++    const int native_required = cpu_prim_required();
+     if (native_required && !s_hd_native_authority)
+         sw_draw_textured_rect_scaled(x,y,w,h,u0,v0,u1,v1,cx,cy,tp);
+     if (s_raster_ok)
+@@ -5848,7 +6344,7 @@ static void glb_draw_textured_rect_scaled(int x,int y,int w,int h,int u0,int v0,
+     }
+ }
+ static void glb_draw_line(int x0,int y0,int x1,int y1,uint16_t c){
+-    if (cpu_raster_required()) {
++    if (cpu_prim_required()) {
+         int faithful = native_draw_begin();
+         sw_draw_line(x0,y0,x1,y1,c);
+         native_draw_end(faithful);
+@@ -5857,7 +6353,7 @@ static void glb_draw_line(int x0,int y0,int x1,int y1,uint16_t c){
+     gpu_line(x0,y0,c, x1,y1,c, s_semi_en?s_semi_mode:-1);
+ }
+ static void glb_draw_shaded_line(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1){
+-    if (cpu_raster_required()) {
++    if (cpu_prim_required()) {
+         int faithful = native_draw_begin();
+         sw_draw_shaded_line(x0,y0,c0,x1,y1,c1);
+         native_draw_end(faithful);
+@@ -6488,12 +6984,19 @@ static int init_gpu_raster(void) {
+     s_uAccurate = s_geo_uAccurate = -1;
+     accurate_apply_uniforms();
+     s_uLimits   = p_glGetUniformLocation(s_tex_prog, "u_limits");
+-    s_uHdTexture = p_glGetUniformLocation(s_tex_prog, "u_hd_texture");
++    for (int i = 0; i < HD_SLOTS; i++) {
++        char name[16];
++        snprintf(name, sizeof name, "u_hd_tex%d", i);
++        s_uHdTexture[i] = p_glGetUniformLocation(s_tex_prog, name);
++        snprintf(name, sizeof name, "u_hd_mat%d", i);
++        s_uHdMaterial[i] = p_glGetUniformLocation(s_tex_prog, name);
++    }
++    pbr_lookup_uniforms();
+     if (sampler_units_once_on()) {
+         p_glUseProgram(s_tex_prog);
+         p_glUniform1i(s_uVram, 0);
+         p_glUniform1i(s_uPalette, 1);
+-        p_glUniform1i(s_uHdTexture, 2);
++        for (int i = 0; i < HD_SLOTS; i++) { p_glUniform1i(s_uHdTexture[i], 2 + i); p_glUniform1i(s_uHdMaterial[i], 2 + HD_SLOTS + i); }
+     }
+     s_tex_uBcls = p_glGetUniformLocation(s_tex_prog, "u_bcls");
+     s_geo_uBcls = p_glGetUniformLocation(s_geo_prog, "u_bcls");
+@@ -6595,6 +7098,8 @@ static int init_gpu_raster(void) {
+         p_glVertexAttribPointer(11, 4, GL_FLOAT, GL_FALSE, st, (void*)(21*sizeof(float))); p_glEnableVertexAttribArray(11); /* HD source */
+         p_glVertexAttribPointer(12, 1, GL_FLOAT, GL_FALSE, st, (void*)(25*sizeof(float))); p_glEnableVertexAttribArray(12); /* HD alpha mode */
+         p_glVertexAttribPointer(13, 1, GL_FLOAT, GL_FALSE, st, (void*)(26*sizeof(float))); p_glEnableVertexAttribArray(13); /* filter */
++        p_glVertexAttribPointer(14, 4, GL_FLOAT, GL_FALSE, st, (void*)(27*sizeof(float))); p_glEnableVertexAttribArray(14); /* PBR normal, ray */
++        p_glVertexAttribPointer(15, 4, GL_FLOAT, GL_FALSE, st, (void*)(31*sizeof(float))); p_glEnableVertexAttribArray(15); /* PBR tangent */
+     }
+ 
+     p_glGenVertexArrays(1, &s_blit_vao);
+@@ -6987,6 +7492,7 @@ void gl_renderer_shutdown(void) {
+     s_raw_pbo = 0;
+     free(s_conv); s_conv = NULL;
+     s_hq_n = 0; s_hq_vn = 0;   /* queued window draws die with the context */
++    s_mat_none = 0;
+     s_raster_ok = 0;
+     /* New context regenerates s_present_tex empty; a stale size makes
+      * upload_present_tex take glTexSubImage2D into an unallocated texture
+@@ -7004,6 +7510,8 @@ void gl_renderer_shutdown(void) {
+     s_hold_tw = 0;
+     s_hold_th = 0;
+     post_aa_release();
++    s_line_prog = 0;
++    if (s_line_aa < 0) s_line_aa = 1;
+     postfx_release();
+ }
+ 
+@@ -7253,6 +7761,7 @@ void gl_renderer_invalidate_present(void) {
+ void gl_renderer_restage_vram_after_savestate(void) {
+     GL_RT_SYNC("restage_vram_after_savestate");
+     gpu_hd_textures_restage();
++    hd_memo_forget();
+     if (!s_raster_ok || !s_vram) return;
+     /* Belt-and-suspenders after boot_state VRAM apply: force CPU mirror → FBO
+      * even if a depth24 skip swallowed the restore, then re-arm scanout-band
+@@ -8049,6 +8558,7 @@ static void gl_perf_present_enter(void) {
+ 
+ /* End of present (after SwapWindow). wide = native-wide path. */
+ static void gl_perf_present_exit(int wide) {
++    s_hd_memo_picture++;
+     if (!s_pf_on || rthf_owns_timer()) return;
+     uint64_t now = SDL_GetPerformanceCounter();
+     p_glEndQuery(GL_TIME_ELAPSED);   /* end present_q[b] */
+@@ -10323,6 +10833,27 @@ static void present_target_quad(GLuint tex, float tex_w, float tex_h,
+     glViewport(lx, ly, lw, lh);
+     p_glActiveTexture(PSXGL_TEXTURE0);
+     glBindTexture(GL_TEXTURE_2D, tex);
++    /* Battle & Chase: line anti-aliasing. Rendered content above native scale
++     * only; scanlines and FSR keep the normal path. */
++    if (v_flip && src_scale > 1 && lw > 0 && lh > 0 && w > 0 && h > 0 &&
++        s_upscaler == GL_UPSCALER_OFF && !s_scanline_on && line_aa_ready()) {
++        const float ss = (float)src_scale, in = 0.5f / ss;
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        s_fsr_easu_used = 0;
++        p_glUseProgram(s_line_prog);
++        p_glUniform1i(s_line_uTex, 0);
++        present_set_gamma(s_line_uGamma, apply_gamma);
++        p_glUniform2f(s_line_uSize, tex_w * ss, tex_h * ss);
++        p_glUniform2f(s_line_uPpt, (float)lw / ((float)w * ss), (float)lh / ((float)h * ss));
++        p_glUniform4f(s_line_uUv, ((float)x + in) / tex_w, ((float)y + in) / tex_h,
++                      ((float)(x + w) - in) / tex_w, ((float)(y + h) - in) / tex_h);
++        p_glBindVertexArray(s_present_vao);
++        glDrawArrays(GL_TRIANGLES, 0, 3);
++        p_glBindVertexArray(0);
++        p_glUseProgram(0);
++        return;
++    }
+     /* The area resolve averages bilinear taps; it needs LINEAR whatever the
+      * AA setting (the source is already the supersampled image). */
+     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (linear || area) ? GL_LINEAR : GL_NEAREST);
+@@ -10616,6 +11147,7 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
+         present_target_quad(src_tex, tw, th,
+                             src_x, src_y, w, h, linear, lx, ly, lw, lh, 1, 1, src_scale);
+         postfx_note_source(src_fbo, src_tex, tw, th, src_x, src_y, w, h);
++        depth_record_shown(disp_x, disp_y, w, h);
+         if (rth_replaying()) seq_grab(src_fbo, src_x, src_y, w, h, src_scale, 0);
+     }
+     PSTAGE(2);
+@@ -10810,6 +11342,7 @@ static int present_wide_fbo_impl(int disp_x, int disp_y, int disp_h, int linear,
+         postfx_note_center(s_hr_fbo, s_hr_tex, present_alloc_extent(VRAM_W, s_hr_scale),
+                            present_alloc_extent(VRAM_H, s_hr_scale), disp_x, disp_y,
+                            g_wide_w - 2 * g_wide_off, disp_h, g_wide_off, g_wide_w);
++    depth_record_shown(disp_x, disp_y, g_wide_w - 2 * g_wide_off, disp_h);
+     pres_record(GL_PRES_WIDE, disp_x, disp_y, g_wide_w, disp_h, lx, ly, lw, lh);
+     if (shutter < 65536u)
+         present_shutter_bars(shutter, lx, ly, lw, lh, g_wide_off, g_wide_w);
+@@ -11473,7 +12006,9 @@ static uint64_t s_rth_presents = 0, s_rth_presents_stale = 0;
+ #define RTHF_TAGGED    0x0002u
+ #define RTHF_BD_SHIFT  2          /* bits 2-3: psx_ws_prim_in_backdrop() 0..3 */
+ 
++static int s_rthe_semi_en, s_rthe_semi_mode;
+ static void rth_mirror_resync(void) {
++    s_rthe_semi_en = s_rthe_semi_mode = -1;
+     s_rthm_scale = s_out_scale;
+     s_rthm_wide_w = g_wide_w;
+     s_rthm_wide_off = g_wide_off;
+@@ -11505,7 +12040,40 @@ static int rth_mirror_wide_present_ok(int base_x) {
+     return 0;
+ }
+ 
++/* gpu.c sends up to three overrides (exact corners, perspective, depth) before
++ * every triangle and clears them again after it: six records or more around
++ * each one. They only matter to the next triangle, so the last value waits
++ * here and travels inside that triangle's record. Anything else that is
++ * recorded, or a hand-over of the context, sends them on their own first. */
++static struct { int bits; int32_t precise[7], persp[4], depth[4]; } s_rthp;
++static int s_rthe_semi_en = -1, s_rthe_semi_mode = -1;   /* last sent, -1: unknown */
++static void rth_flush_overrides(void) {
++    const int bits = s_rthp.bits;
++    s_rthp.bits = 0;
++    if (bits & 1) rth_rec_ints(RTH_PRECISE, 0, 7, s_rthp.precise);
++    if (bits & 2) rth_rec_ints(RTH_PERSP, 0, 4, s_rthp.persp);
++    if (bits & 4) rth_rec_ints(RTH_DEPTH, 0, 4, s_rthp.depth);
++}
++static int rth_recording(void) { return s_rth_on && !rt_on_render_thread() && !rt_held(); }
++static int rth_rec_tri(uint16_t op, int n, const int32_t *v) {
++    const int bits = s_rthp.bits;
++    if (!bits) return rth_rec_ints(op, rth_prim_flags(), n, v);
++    s_rthp.bits = 0;
++    int32_t r[2 + 15 + 19];
++    int k = 2;
++    r[0] = bits; r[1] = op;
++    if (bits & 1) { memcpy(r + k, s_rthp.precise, sizeof s_rthp.precise); k += 7; }
++    if (bits & 2) { memcpy(r + k, s_rthp.persp, sizeof s_rthp.persp); k += 4; }
++    if (bits & 4) { memcpy(r + k, s_rthp.depth, sizeof s_rthp.depth); k += 4; }
++    memcpy(r + k, v, (size_t)n * sizeof *v);
++    return rth_rec_ints(RTH_TRI_EX, rth_prim_flags(), k + n, r);
++}
++#define RTH_REC_TRI(op, ...) do { const int32_t rth_v_[] = { __VA_ARGS__ }; \
++    rth_rec_tri((op), (int)(sizeof rth_v_ / sizeof rth_v_[0]), rth_v_); } while (0)
++
+ static int rth_rec_ints(uint16_t op, uint16_t flags, int n, const int32_t *v) {
++    if (s_rthp.bits && op != RTH_SEMI && op != RTH_MOD && op != RTH_HD_NOTE && op != RTH_STATE)
++        rth_flush_overrides();
+     int32_t *p = (int32_t *)rt_cmd_begin(op, flags, (uint32_t)n * 4u);
+     if (!p) return 0;
+     memcpy(p, v, (size_t)n * 4u);
+@@ -11543,7 +12111,7 @@ static uint16_t rth_prim_flags(void) {
+ static int gl_rth_eligible(void) {
+     extern int psx_netplay_active(void);
+     return s_raster_ok && s_ctx && !s_cpu_auth_dual && !s_depth24_skip_up &&
+-           !(s_hd_native_authority && s_rth_a0_open) &&
++           !(s_hd_native_authority && s_rth_a0_open && !s_rth_a0_async) &&
+            !gpu_display_is_depth24() && !s_pass_active &&
+            !psx_netplay_active() && !psx_openxr_session_active() &&
+            gr_backend() == GR_BACKEND_OPENGL;
+@@ -11556,11 +12124,28 @@ static int gl_rth_eligible(void) {
+  * VRAM: no A0 payload can be streaming (its header takes the context). */
+ static void rth_hd_publish_private(void) {
+     if (!s_hd_native_authority) return;
++    uint16_t *words = NULL;
++    const int *q = s_rth_a0_rect;
++    if (s_rth_a0_async) {      /* a half-received upload lives only in gpu.c's array */
++        s_rth_a0_async = 0;    /* from here on the context stays until the commit */
++        words = (uint16_t *)malloc((size_t)q[2] * q[3] * sizeof(uint16_t));
++        if (!words) return;
++        for (int j = 0; j < q[3]; ++j) for (int i = 0; i < q[2]; ++i)
++            words[(size_t)j * q[2] + i] =
++                s_rth_vram_pub[((q[1] + j) & PSX_GPU_VRAM_Y_MASK) * VRAM_W + ((q[0] + i) & 1023)];
++    }
+     memcpy(s_rth_vram_pub, s_rth_vram_priv, (size_t)VRAM_W * VRAM_H * sizeof(uint16_t));
++    if (words) {
++        for (int j = 0; j < q[3]; ++j) for (int i = 0; i < q[2]; ++i)
++            s_rth_vram_pub[((q[1] + j) & PSX_GPU_VRAM_Y_MASK) * VRAM_W + ((q[0] + i) & 1023)] =
++                words[(size_t)j * q[2] + i];
++        free(words);
++    }
+ }
+ 
+ static void gl_rth_acquire(const char *reason) {
+     if (!s_rth_on || rt_on_render_thread() || rt_held()) return;
++    rth_flush_overrides();
+     rt_acquire(reason);
+     rth_hd_publish_private();
+     s_vram = s_rth_vram_pub;
+@@ -11622,6 +12207,7 @@ static int rth_record_present(uint16_t op, int n, const int32_t *v) {
+     size_t bytes = sizeof hd;
+     for (int i = 0; i < 4; i++)
+         if (hd.has & (1 << i)) bytes += (size_t)hd.w[i] * hd.h[i] * 4u;
++    rth_flush_overrides();
+     uint8_t *p = (uint8_t *)rt_cmd_begin(op, 0, (uint32_t)bytes);
+     if (!p) return 0;
+     memcpy(p, &hd, sizeof hd);
+@@ -11909,8 +12495,17 @@ static int  rtb_texture_filter(void) { return s_tex_filter; }
+ static void rtb_set_dither(int on) {
+     RTH_DIRECT_OR(RTH_REC(RTH_DITHER, 0, on ? 1 : 0)); glb_set_dither(on); }
+ static void rtb_set_semi_transparency(int e, int m) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_SEMI, 0, e, m)); glb_set_semi_transparency(e, m); }
++    if (rth_recording()) {
++        if (e == s_rthe_semi_en && m == s_rthe_semi_mode) return;
++        if (rth_record_mode()) {
++            s_rthe_semi_en = e; s_rthe_semi_mode = m;
++            RTH_REC(RTH_SEMI, 0, e, m);
++            return;
++        }
++    }
++    glb_set_semi_transparency(e, m); }
+ static void rtb_set_mask_bits(int sb, int cb) {
++    s_rthe_mask_check = cb;
+     RTH_DIRECT_OR(RTH_REC(RTH_MASK, 0, sb, cb)); glb_set_mask_bits(sb, cb); }
+ static void rtb_set_texture_window(uint32_t r) {
+     RTH_DIRECT_OR(RTH_REC(RTH_TWIN, 0, (int32_t)r)); glb_set_texture_window(r); }
+@@ -11918,23 +12513,27 @@ static void rtb_set_color_modulation(int r, int g, int b, int raw) {
+     RTH_DIRECT_OR(RTH_REC(RTH_MOD, 0, r, g, b, raw)); glb_set_color_modulation(r, g, b, raw); }
+ static void rtb_set_precise_triangle(int en, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                                      int32_t x2, int32_t y2) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_PRECISE, 0, en, x0, y0, x1, y1, x2, y2));
++    if (rth_recording()) {
++        const int32_t v[7] = { en, x0, y0, x1, y1, x2, y2 };
++        memcpy(s_rthp.precise, v, sizeof v); s_rthp.bits |= 1;
++        return;
++    }
+     glb_set_precise_triangle(en, x0, y0, x1, y1, x2, y2);
+ }
+ static void rtb_set_depth_triangle(int en, float z0, float z1, float z2) {
+-    if (rth_record_mode()) {
++    if (rth_recording()) {
+         int32_t v[4] = { en, 0, 0, 0 };
+         memcpy(&v[1], &z0, 4); memcpy(&v[2], &z1, 4); memcpy(&v[3], &z2, 4);
+-        rth_rec_ints(RTH_DEPTH, 0, 4, v);
++        memcpy(s_rthp.depth, v, sizeof v); s_rthp.bits |= 4;
+         return;
+     }
+     glb_set_depth_triangle(en, z0, z1, z2);
+ }
+ static void rtb_set_perspective_triangle(int en, float q0, float q1, float q2) {
+-    if (rth_record_mode()) {
++    if (rth_recording()) {
+         int32_t v[4] = { en, 0, 0, 0 };
+         memcpy(&v[1], &q0, 4); memcpy(&v[2], &q1, 4); memcpy(&v[3], &q2, 4);
+-        rth_rec_ints(RTH_PERSP, 0, 4, v);
++        memcpy(s_rthp.persp, v, sizeof v); s_rthp.bits |= 2;
+         return;
+     }
+     glb_set_perspective_triangle(en, q0, q1, q2);
+@@ -11944,18 +12543,18 @@ static void rtb_fill_rect(int x, int y, int w, int h, uint16_t c) {
+ static void rtb_copy_rect(int sx, int sy, int dx, int dy, int w, int h) {
+     RTH_DIRECT_OR(RTH_REC(RTH_COPY, 0, sx, sy, dx, dy, w, h)); glb_copy_rect(sx, sy, dx, dy, w, h); }
+ static void rtb_draw_flat_triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_FLAT_TRI, rth_prim_flags(), x0, y0, x1, y1, x2, y2, c));
++    RTH_DIRECT_OR(RTH_REC_TRI(RTH_FLAT_TRI, x0, y0, x1, y1, x2, y2, c));
+     glb_draw_flat_triangle(x0, y0, x1, y1, x2, y2, c);
+ }
+ static void rtb_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1, uint16_t c1,
+                                       int x2, int y2, uint16_t c2) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_GOURAUD_TRI, rth_prim_flags(), x0, y0, c0, x1, y1, c1, x2, y2, c2));
++    RTH_DIRECT_OR(RTH_REC_TRI(RTH_GOURAUD_TRI, x0, y0, c0, x1, y1, c1, x2, y2, c2));
+     glb_draw_gouraud_triangle(x0, y0, c0, x1, y1, c1, x2, y2, c2);
+ }
+ static void rtb_draw_textured_triangle(int x0, int y0, int u0, int v0, int x1, int y1, int u1, int v1,
+                                        int x2, int y2, int u2, int v2,
+                                        uint16_t cx, uint16_t cy, uint16_t tp) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_TEX_TRI, rth_prim_flags(), x0, y0, u0, v0, x1, y1, u1, v1,
++    RTH_DIRECT_OR(RTH_REC_TRI(RTH_TEX_TRI, x0, y0, u0, v0, x1, y1, u1, v1,
+                           x2, y2, u2, v2, cx, cy, tp));
+     glb_draw_textured_triangle(x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2, cx, cy, tp);
+ }
+@@ -11963,7 +12562,7 @@ static void rtb_draw_shaded_textured_triangle(int x0, int y0, int u0, int v0, ui
+                                               int x1, int y1, int u1, int v1, uint32_t c1,
+                                               int x2, int y2, int u2, int v2, uint32_t c2,
+                                               uint16_t cx, uint16_t cy, uint16_t tp, int raw) {
+-    RTH_DIRECT_OR(RTH_REC(RTH_SHADED_TEX_TRI, rth_prim_flags(),
++    RTH_DIRECT_OR(RTH_REC_TRI(RTH_SHADED_TEX_TRI,
+                           x0, y0, u0, v0, (int32_t)c0, x1, y1, u1, v1, (int32_t)c1,
+                           x2, y2, u2, v2, (int32_t)c2, cx, cy, tp, raw));
+     glb_draw_shaded_textured_triangle(x0, y0, u0, v0, c0, x1, y1, u1, v1, c1,
+@@ -12014,6 +12613,9 @@ static void rtb_vram_transfer_in(int x, int y, int w, int h, const uint16_t *d)
+     glb_vram_transfer_in(x, y, w, h, d);
+ }
+ static void hd_note_exec(int op, int x, int y, int w, int h, int sx, int sy) {
++    /* The pack counts real residency changes: nearly every draw only covers
++     * the display buffers and changes nothing. */
++    const uint64_t was = op == GR_HD_NOTE_INVALIDATE ? gpu_hd_textures_revision() : 0;
+     switch (op) {
+     case GR_HD_NOTE_TRACK_UPLOAD: gpu_hd_textures_track_upload(x, y, w, h, NULL); break;
+     case GR_HD_NOTE_BEGIN_UPLOAD: gpu_hd_textures_begin_upload(x, y, w, h); break;
+@@ -12021,18 +12623,30 @@ static void hd_note_exec(int op, int x, int y, int w, int h, int sx, int sy) {
+     case GR_HD_NOTE_END_COPY:     gpu_hd_textures_end_copy(); break;
+     default:                      gpu_hd_textures_invalidate(x, y, w, h); break;
+     }
++    if (!was || gpu_hd_textures_revision() != was) hd_memo_forget();
+ }
+ /* After the upload/draw it follows, in command order, against s_vram. */
+ static void rtb_vram_upload_open(int open) {
+     s_rth_a0_open = open;
++    s_rth_a0_async = 0;
+     if (!open && s_hd_authority_pending) gl_renderer_set_hd_texture_mode(1);
+     /* gpu.c streams the payload into its array and reads it back for
+      * mask-checked words: under HD authority take the context so that array
+      * holds every earlier native draw, and keep it until the commit
+      * (eligibility). Also when a savestate restores a state mid-A0. */
+-    if (open && s_hd_native_authority) GL_RT_SYNC("hd_upload");
++    if (!open || !s_hd_native_authority) return;
++    if (!g_psx_mod_sync_uploads && !s_rthe_mask_check && rth_record_mode()) {
++        s_rth_a0_async = 1;
++        s_rth_a0_rect[0] = s_rth_a0_rect[1] = 0;      /* the note names the real one */
++        s_rth_a0_rect[2] = VRAM_W; s_rth_a0_rect[3] = VRAM_H;
++        return;
++    }
++    GL_RT_SYNC("hd_upload");
+ }
+ static void rtb_hd_texture_note(int op, int x, int y, int w, int h, int sx, int sy) {
++    if (op == GR_HD_NOTE_BEGIN_UPLOAD && s_rth_a0_async) {
++        s_rth_a0_rect[0] = x; s_rth_a0_rect[1] = y; s_rth_a0_rect[2] = w; s_rth_a0_rect[3] = h;
++    }
+     RTH_DIRECT_OR(RTH_REC(RTH_HD_NOTE, 0, op, x, y, w, h, sx, sy)); hd_note_exec(op, x, y, w, h, sx, sy); }
+ static void rtb_vram_transfer_out(int x, int y, int w, int h, uint16_t *d) {
+     if (!d || w <= 0 || h <= 0) return;
+@@ -12234,6 +12848,17 @@ static void gl_rth_exec_inner(void *user, const RtCmd *c, const void *payload) {
+         glb_set_depth_triangle(v[0], z[0], z[1], z[2]);
+         break;
+     }
++    case RTH_TRI_EX: {                   /* overrides, then the triangle itself */
++        const int bits = v[0];
++        RtCmd tri = *c;
++        tri.op = (uint16_t)v[1];
++        v += 2;
++        if (bits & 1) { glb_set_precise_triangle(v[0], v[1], v[2], v[3], v[4], v[5], v[6]); v += 7; }
++        if (bits & 2) { float q[3]; memcpy(q, &v[1], sizeof q); glb_set_perspective_triangle(v[0], q[0], q[1], q[2]); v += 4; }
++        if (bits & 4) { float z[3]; memcpy(z, &v[1], sizeof z); glb_set_depth_triangle(v[0], z[0], z[1], z[2]); v += 4; }
++        gl_rth_exec_inner(user, &tri, v);
++        break;
++    }
+     case RTH_FILL:      glb_fill_rect(v[0], v[1], v[2], v[3], (uint16_t)v[4]); break;
+     case RTH_COPY:      glb_copy_rect(v[0], v[1], v[2], v[3], v[4], v[5]); break;
+     case RTH_FLAT_TRI:  glb_draw_flat_triangle(v[0], v[1], v[2], v[3], v[4], v[5], (uint16_t)v[6]); break;
+@@ -12350,6 +12975,7 @@ int gl_renderer_render_thread_start(int max_frames) {
+     s_rth_vram_pub = s_vram;
+     s_rth_vram_priv = priv;
+     s_rthe_flat_bd = s_rthe_vp_w = s_rthe_bg_full = s_rthe_split_width = -1;
++    s_rthe_mask_check = s_mask_check;
+     rth_mirror_resync();
+     s_vram = priv;
+     rth_rebind_vram(priv);
+@@ -12380,6 +13006,7 @@ int gl_renderer_render_thread_start(int max_frames) {
+ void gl_renderer_render_thread_stop(void) {
+     if (!s_rth_on) return;
+     const int held = rt_held();
++    if (!held) rth_flush_overrides();
+     rt_stop();                       /* drains; the context is current here again */
+     pt_end();
+     /* Unheld, the private copy holds the final HD-authoritative draws. */
+diff --git a/runtime/src/gpu_hd_textures.cpp b/runtime/src/gpu_hd_textures.cpp
+index d5a8ab8a..16635418 100644
+--- a/runtime/src/gpu_hd_textures.cpp
++++ b/runtime/src/gpu_hd_textures.cpp
+@@ -505,6 +505,10 @@ extern "C" int gpu_hd_textures_residency_load(const uint8_t* data, size_t size)
+     return hd_texture_pack_tracking_state_load(session->beetle, data + kResidencyHeader,
+                                                size - kResidencyHeader);
+ }
++/* Moves whenever a tracked upload was dropped, split or replaced; 0: unknown. */
++extern "C" uint64_t gpu_hd_textures_revision(void) {
++    return session && session->duck && !session->beetle ? duck_texture_pack_revision(session->duck) + 1u : 0u;
++}
+ extern "C" void gpu_hd_textures_invalidate(int x, int y, int width, int height) {
+     if (!session || width < 1 || height < 1) return;
+     if (width > 1024 || height > 512) { gpu_hd_textures_reset_tracking(); return; }
+@@ -622,6 +626,7 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+                 image->source_width = match.source_width; image->source_height = match.source_height;
+                 image->origin_u = match.origin_u; image->origin_v = match.origin_v;
+                 image->cache_key = match.entry_id;
++                image->path = match.replacement_path;
+                 image->alpha_mode = match.key.semitransparent ? 3 : 2;
+             } else {
+                 std::array<uint16_t,256> palette{};
+@@ -675,3 +680,5 @@ extern "C" void gpu_hd_textures_observe_draw(uint16_t tp, uint16_t cx, uint16_t
+         ++session->diag.draw_queries; dump_query(query, semi);
+     }
+ }
++
++#include "hd_material.inc"
+diff --git a/runtime/src/gpu_render.c b/runtime/src/gpu_render.c
+index 5572f25f..4dc0c130 100644
+--- a/runtime/src/gpu_render.c
++++ b/runtime/src/gpu_render.c
+@@ -108,6 +108,7 @@ static void hd_note(int op, int x, int y, int w, int h, const uint16_t *words) {
+ /* Residency describes guest native words, so any draw/copy which can touch
+  * an upload ends its identity. Run after submission: an overlapping texture
+  * draw must resolve its source before the destination invalidates it. */
++extern int g_psx_mod_skip_native;
+ static void hd_invalidate_draw(int x0, int y0, int x1, int y1) {
+     int ax0, ay0, ax1, ay1;
+     if (!gpu_hd_textures_active()) return;
+@@ -116,6 +117,9 @@ static void hd_invalidate_draw(int x0, int y0, int x1, int y1) {
+     y0 += g_hd_offset_y; y1 += g_hd_offset_y;
+     if (x0 < ax0) x0 = ax0; if (x1 > ax1) x1 = ax1;
+     if (y0 < ay0) y0 = ay0; if (y1 > ay1) y1 = ay1;
++    /* The title samples nothing from its display buffers now (see
++     * gpu_gl_renderer.c): thousands of notes per picture for nothing. */
++    if (g_psx_mod_skip_native && ax1 < 320 && ay1 < 480) return;
+     if (x0 <= x1 && y0 <= y1)
+         hd_note(GR_HD_NOTE_INVALIDATE, x0, y0, x1 - x0 + 1, y1 - y0 + 1, NULL);
+ }
+diff --git a/runtime/src/hd_material.inc b/runtime/src/hd_material.inc
+new file mode 100644
+index 00000000..0242b039
+--- /dev/null
++++ b/runtime/src/hd_material.inc
+@@ -0,0 +1,134 @@
++/* hd_material.inc -- see hd_material_build in gl_pbr.h. C++, no GL. */
++#include "gl_pbr.h"
++#include "texture_image_decode.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++namespace hd_material {
++/* Reads <stem><suffix>.<png|webp|jpg|jpeg>, resampled to w x h. */
++static bool load_map(const std::string &stem, const char *suffix, uint32_t w, uint32_t h, std::vector<uint8_t> &out) {
++    static const char *const ext[] = {".png", ".webp", ".jpg", ".jpeg"};
++    for (const char *e : ext) {
++        std::FILE *f = std::fopen((stem + suffix + e).c_str(), "rb");
++        if (!f) continue;
++        std::vector<uint8_t> d;
++        std::fseek(f, 0, SEEK_END); const long n = std::ftell(f); std::fseek(f, 0, SEEK_SET);
++        if (n > 0 && n <= (long)TEXTURE_IMAGE_MAX_ENCODED_BYTES) { d.resize((size_t)n); if (std::fread(d.data(), 1, d.size(), f) != d.size()) d.clear(); }
++        std::fclose(f);
++        DecodedTextureImage im; std::string err;
++        if (d.empty() || !texture_image_decode(d.data(), d.size(), TEXTURE_IMAGE_DEFAULT_DECODED_BUDGET, im, err) || !im.width || !im.height) {
++            std::fprintf(stdout, "psxrecomp: material map '%s%s%s' unreadable: %s\n", stem.c_str(), suffix, e, err.c_str());
++            continue;
++        }
++        out.resize((size_t)w * h * 4);
++        for (uint32_t y = 0; y < h; ++y) {
++            const uint32_t y0 = (uint32_t)((uint64_t)y * im.height / h), y1 = std::max(y0 + 1, (uint32_t)((uint64_t)(y + 1) * im.height / h));
++            for (uint32_t x = 0; x < w; ++x) {
++                const uint32_t x0 = (uint32_t)((uint64_t)x * im.width / w), x1 = std::max(x0 + 1, (uint32_t)((uint64_t)(x + 1) * im.width / w));
++                uint32_t s[4] = {}, c = 0;
++                for (uint32_t v = y0; v < y1; ++v) for (uint32_t u = x0; u < x1; ++u, ++c)
++                    for (int k = 0; k < 4; ++k) s[k] += im.rgba[((size_t)v * im.width + u) * 4 + k];
++                for (int k = 0; k < 4; ++k) out[((size_t)y * w + x) * 4 + k] = (uint8_t)(s[k] / c);
++            }
++        }
++        return true;
++    }
++    return false;
++}
++/* Box blur, edges clamped, running sums. */
++static void blur(const std::vector<float> &a, std::vector<float> &o, int w, int h, int r) {
++    std::vector<float> t(a.size()); o.resize(a.size());
++    const float k = 1.0f / (float)(2 * r + 1);
++    for (int y = 0; y < h; ++y) {
++        const float *s = &a[(size_t)y * w]; float sum = 0;
++        for (int i = -r; i <= r; ++i) sum += s[std::clamp(i, 0, w - 1)];
++        for (int x = 0; x < w; ++x) { t[(size_t)y * w + x] = sum * k; sum += s[std::min(x + r + 1, w - 1)] - s[std::max(x - r, 0)]; }
++    }
++    for (int x = 0; x < w; ++x) {
++        float sum = 0;
++        for (int i = -r; i <= r; ++i) sum += t[(size_t)std::clamp(i, 0, h - 1) * w + x];
++        for (int y = 0; y < h; ++y) { o[(size_t)y * w + x] = sum * k; sum += t[(size_t)std::min(y + r + 1, h - 1) * w + x] - t[(size_t)std::max(y - r, 0) * w + x]; }
++    }
++}
++static uint8_t u8(float v) { return (uint8_t)std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f); }
++static float ramp(float a, float b, float v) { const float t = std::clamp((v - a) / (b - a), 0.0f, 1.0f); return t * t * (3 - 2 * t); }
++}  // namespace hd_material
++
++extern "C" int hd_material_build(const char *path, const uint8_t *rgba, uint32_t W, uint32_t H, uint32_t stride,
++                                 int kart, uint8_t *nrm, uint8_t *emi) {
++    using namespace hd_material;
++    const int w = (int)std::max(1u, W / 2), h = (int)std::max(1u, H / 2);
++    const size_t n = (size_t)w * h;
++    try {
++        std::vector<float> lum(n), val(n), sat(n), lo, hi, v2, v3;
++        std::vector<uint8_t> rgb(n * 3);
++        /* Half size, see-through texels left out so their black never counts. */
++        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
++            float c[3] = {}, k = 0;
++            for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) {
++                const uint8_t *s = rgba + (size_t)std::min<uint32_t>(y * 2 + j, H - 1) * stride + (size_t)std::min<uint32_t>(x * 2 + i, W - 1) * 4;
++                if (!s[3]) continue;
++                for (int q = 0; q < 3; ++q) c[q] += s[q];
++                k += 1;
++            }
++            const size_t o = (size_t)y * w + x;
++            for (int q = 0; q < 3; ++q) { c[q] = k > 0 ? c[q] / (k * 255.0f) : 0.5f; rgb[o * 3 + q] = u8(c[q]); }
++            const float mx = std::max({c[0], c[1], c[2]}), mn = std::min({c[0], c[1], c[2]});
++            lum[o] = 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; val[o] = mx; sat[o] = mx > 0 ? (mx - mn) / mx : 0;
++        }
++        const int r1 = std::max(1, std::min(w, h) / 64), r2 = std::max(2, std::min(w, h) / 12);
++        blur(lum, lo, w, h, r1); blur(lum, hi, w, h, r2); blur(val, v2, w, h, r2); blur(val, v3, w, h, std::max(3, std::min(w, h) / 5));
++        /* How much of the picture would glow: a lamp is small, a wall is not. A
++         * larger patch counts only when it is bright to the eye: yellow or green
++         * glass does, a highlight on red or blue paint does not. */
++        auto lamp = [&](size_t o) { return ramp(0.82f, 0.94f, val[o]) * ramp(0.42f, 0.66f, sat[o]) 
++                   * std::max(ramp(0.10f, 0.26f, val[o] - v2[o]), ramp(0.10f, 0.26f, val[o] - v3[o]) * ramp(0.52f, 0.68f, lum[o])); };
++        float lit = 0;
++        for (size_t o = 0; o < n; ++o) lit += lamp(o);
++        const float glow = 1.0f - ramp(0.06f, 0.16f, lit / (float)n);
++        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
++            const size_t o = (size_t)y * w + x;
++            auto at = [&](const std::vector<float> &a, int i, int j) { return a[(size_t)std::clamp(y + j, 0, h - 1) * w + std::clamp(x + i, 0, w - 1)]; };
++            /* Light parts stand out: fine grain plus the broader shapes. */
++            float dx = (at(lum, 1, 0) - at(lum, -1, 0)) * 0.9f + (at(lo, r1, 0) - at(lo, -r1, 0)) * 1.1f;
++            float dy = (at(lum, 0, 1) - at(lum, 0, -1)) * 0.9f + (at(lo, 0, r1) - at(lo, 0, -r1)) * 1.1f;
++            const float len = std::sqrt(dx * dx + dy * dy), cap = len > 0.7f ? 0.7f / len : 1.0f;
++            nrm[o * 4]     = u8(0.5f - dx * cap * 0.5f);
++            nrm[o * 4 + 1] = u8(0.5f - dy * cap * 0.5f);
++            const float grain = std::clamp(std::fabs(lum[o] - hi[o]) * 2.5f, 0.0f, 1.0f);
++            const float grey = 1.0f - ramp(0.08f, 0.30f, sat[o]);
++            /* A kart is paint and bare metal, a circuit is ground and stone. */
++            const float metal = kart ? grey * ramp(0.34f, 0.5f, lum[o]) * (1.0f - ramp(0.78f, 0.9f, lum[o])) * 0.7f : 0.0f;
++            const float rough = kart ? 0.46f - 0.16f * sat[o] - 0.08f * metal + 0.22f * grain + 0.3f * (1.0f - ramp(0.04f, 0.22f, val[o]))
++                                     : 0.80f - 0.12f * ramp(0.55f, 0.95f, lum[o]) + 0.12f * grain;
++            nrm[o * 4 + 2] = u8(rough); nrm[o * 4 + 3] = u8(metal);
++            const float e = lamp(o) * glow;
++            for (int q = 0; q < 3; ++q) emi[o * 4 + q] = u8(std::pow(rgb[o * 3 + q] / 255.0f, 2.2f) * e);
++            emi[o * 4 + 3] = u8(1.0f - std::clamp((hi[o] - lum[o]) * 0.9f, 0.0f, 0.45f));
++        }
++        if (!path || !path[0]) return 0;
++        std::string stem = path;
++        const size_t dot = stem.find_last_of('.'), cut = stem.find_last_of("/\\");
++        if (dot != std::string::npos && (cut == std::string::npos || dot > cut)) stem.resize(dot);
++        std::vector<uint8_t> m; int files = 0;
++        if (load_map(stem, "_normal", w, h, m)) {      /* OpenGL convention: green points up */
++            ++files;
++            for (size_t o = 0; o < n; ++o) { nrm[o * 4] = m[o * 4]; nrm[o * 4 + 1] = (uint8_t)(255 - m[o * 4 + 1]); }
++        }
++        if (load_map(stem, "_roughness", w, h, m)) { ++files; for (size_t o = 0; o < n; ++o) nrm[o * 4 + 2] = m[o * 4]; }
++        if (load_map(stem, "_metallic", w, h, m))  { ++files; for (size_t o = 0; o < n; ++o) nrm[o * 4 + 3] = m[o * 4]; }
++        if (load_map(stem, "_emissive", w, h, m)) {
++            ++files;
++            for (size_t o = 0; o < n; ++o) for (int q = 0; q < 3; ++q)
++                emi[o * 4 + q] = u8(std::pow(m[o * 4 + q] / 255.0f, 2.2f) * (m[o * 4 + 3] / 255.0f));
++        }
++        return files;
++    } catch (...) {
++        for (size_t o = 0; o < n; ++o) { const uint8_t a[4] = {128, 128, 166, 0}, b[4] = {0, 0, 0, 255}; std::memcpy(nrm + o * 4, a, 4); std::memcpy(emi + o * 4, b, 4); }
++        return 0;
++    }
++}
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 7fd9443c..b96161e0 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -12918,9 +12918,27 @@ static void dynres_tick_rt(double now_s, double wall, double period, int held,
+     dynres_apply_level(level);
+ }
+ 
++/* Highest scale the title mod lets dynamic resolution pick (0 = no limit).
++ * battlechase: its in-between frames can leave the controller calling the
++ * guest the limit while the cost is really the pixels. */
++extern "C" int g_psx_mod_scale_cap = 0;
++
+ /* One guest VBlank, after its present. */
+ static void dynres_tick(void) {
+     if (!g_dynres.active || !g_gl_active) return;
++    {
++        const int top = gl_renderer_dynamic_resolution_ceiling();
++        int lim = g_psx_mod_scale_cap > 0 && g_psx_mod_scale_cap < top ? g_psx_mod_scale_cap : top;
++        if (lim < g_dynres.ctl.floor) lim = g_dynres.ctl.floor;
++        if (top > 0 && g_dynres.rt.ceiling > 0) {
++            g_dynres.rt.ceiling = lim;
++            if (g_dynres.rt.level > lim) g_dynres.rt.level = lim;
++        }
++        if (top > 0 && g_dynres.ctl.ceiling > 0 && !g_dynres.rt_mode) {
++            g_dynres.ctl.ceiling = lim;
++            if (g_dynres.ctl.level > lim) g_dynres.ctl.level = lim;
++        }
++    }
+     const uint64_t now = SDL_GetPerformanceCounter();
+     const double freq = (double)SDL_GetPerformanceFrequency();
+     GlHostLedger led;
+@@ -20013,6 +20031,10 @@ static const PsxRuntimeMenuHost kRuntimeMenuHost = {
+     nullptr, runtime_menu_setting_get, runtime_menu_setting_set, runtime_menu_setting_enabled,
+ };
+ 
++/* Battle & Chase: the title's own start options (src/debug_menu.cpp), such as
++ * the windowless --prepare step. -1 = start the game as usual. */
++extern "C" int bc_startup(int argc, char** argv);
++
+ int main(int argc, char** argv) {
+     psx_disc_warning_set("");
+     g_main_argc = argc;
+@@ -20043,6 +20065,7 @@ int main(int argc, char** argv) {
+     /* Force line-buffered output so messages appear even if killed. */
+     std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+     std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
++    if (const int title_result = bc_startup(argc, argv); title_result >= 0) return title_result;
+     std::fprintf(stderr, "psxrecomp: main() entered\n");
+     psx_stderr_async_init();   /* PSX_X_LOG_ASYNC (OFF by default) */
+ #ifdef _WIN32
+diff --git a/runtime/src/memory.c b/runtime/src/memory.c
+index b05ec392..b75f6002 100644
+--- a/runtime/src/memory.c
++++ b/runtime/src/memory.c
+@@ -58,6 +58,48 @@ static uint8_t mod_memory[MOD_MEMORY_SIZE];
+ static uint32_t mod_memory_used;
+ static uint8_t mod_gpu_dma_memory[PSX_MOD_GPU_DMA_APERTURE_SIZE];
+ static uint32_t mod_gpu_dma_memory_used;
++/* Per-frame packet arena at the top of the aperture (battlechase seam filler).
++ * Rebuilt every frame, so it is not part of save states and does not change
++ * their layout: states made before it existed keep loading. Unwritten words
++ * are list terminators, so a stale link into it ends the list. */
++#define SEAM_ARENA_OFF (4u * 1024u * 1024u)
++static uint32_t seam_arena_used;
++static int seam_arena_offset(uint32_t phys, uint32_t width, uint32_t *offset) {
++    const uint32_t base = PSX_MOD_GPU_DMA_APERTURE_BASE + SEAM_ARENA_OFF;
++    if (!seam_arena_used || phys < base || phys - base > seam_arena_used ||
++        width > seam_arena_used - (phys - base)) return 0;
++    if (offset) *offset = phys - PSX_MOD_GPU_DMA_APERTURE_BASE;
++    return 1;
++}
++/* Packets of the far view are projected with a camera shrunk by `scale` (same
++ * picture, smaller SZ). gpu.c multiplies their depth back. Aperture addresses. */
++static struct { uint32_t start, end; float scale; } s_far_range[8];
++void psx_mod_gpu_far_range(unsigned index, uint32_t start, uint32_t end, float scale) {
++    if (index >= 8u) return;
++    s_far_range[index].start = start & 0x00FFFFFFu;
++    s_far_range[index].end = end & 0x00FFFFFFu;
++    s_far_range[index].scale = scale;
++}
++float psx_gpu_far_scale(uint32_t address) {
++    address &= 0x00FFFFFFu;
++    if (address < PSX_MOD_GPU_DMA_APERTURE_BASE + SEAM_ARENA_OFF) return 1.0f;
++    for (unsigned i = 0; i < 8u; ++i)
++        if (address >= s_far_range[i].start && address < s_far_range[i].end) return s_far_range[i].scale;
++    return 1.0f;
++}
++uint32_t psx_mod_gpu_seam_arena(uint32_t size) {
++    size = (size + 15u) & ~15u;
++    if (!size || size > PSX_MOD_GPU_DMA_APERTURE_SIZE - SEAM_ARENA_OFF ||
++        mod_gpu_dma_memory_used > SEAM_ARENA_OFF) return 0u;
++    if (seam_arena_used < size) {
++        for (uint32_t i = 0; i < size; i += 4u) {
++            const uint32_t end = 0x00FFFFFFu;
++            memcpy(mod_gpu_dma_memory + SEAM_ARENA_OFF + i, &end, sizeof end);
++        }
++        seam_arena_used = size;
++    }
++    return PSX_MOD_GPU_DMA_GUEST_BASE + SEAM_ARENA_OFF;
++}
+ uint32_t psx_mod_memory_snapshot_bytes(void) {
+     return mod_memory_used || mod_gpu_dma_memory_used
+         ? 16u + mod_memory_used + mod_gpu_dma_memory_used : 0u;
+@@ -143,8 +185,8 @@ uint32_t psx_mod_gpu_dma_memory_alloc(uint32_t size, uint32_t alignment) {
+     if (alignment == 0u) alignment = 1u;
+     if ((alignment & (alignment - 1u)) != 0u || alignment > 4096u) return 0u;
+     start = (mod_gpu_dma_memory_used + alignment - 1u) & ~(alignment - 1u);
+-    if (start > PSX_MOD_GPU_DMA_APERTURE_SIZE ||
+-        size > PSX_MOD_GPU_DMA_APERTURE_SIZE - start)
++    const uint32_t top = seam_arena_used ? SEAM_ARENA_OFF : PSX_MOD_GPU_DMA_APERTURE_SIZE;
++    if (start > top || size > top - start)
+         return 0u;
+     memset(mod_gpu_dma_memory + start, 0, size);
+     mod_gpu_dma_memory_used = start + size;
+@@ -154,10 +196,12 @@ uint32_t psx_mod_gpu_dma_memory_alloc(uint32_t size, uint32_t alignment) {
+ static int mod_gpu_dma_memory_offset(uint32_t phys, uint32_t width,
+                                      uint32_t *offset) {
+     return psx_mod_gpu_dma_aperture_offset_for(
+-        phys, width, mod_gpu_dma_memory_used, offset);
++        phys, width, mod_gpu_dma_memory_used, offset) ||
++        seam_arena_offset(phys, width, offset);
+ }
+ 
+ uint32_t psx_mod_gpu_dma_resolve_address(uint32_t address) {
++    if (seam_arena_offset(address & 0x00FFFFFCu, 4u, NULL)) return address & 0x00FFFFFCu;
+     return psx_mod_gpu_dma_resolve_address_for(
+         address, mod_gpu_dma_memory_used);
+ }
+@@ -182,6 +226,7 @@ int psx_mod_write_gpu_draw_memory(uint32_t address,const void *data,uint32_t byt
+ }
+ 
+ uint32_t psx_gpu_packet_key(uint32_t address) {
++    if (seam_arena_offset(address & 0x1FFFFFFCu, 4u, NULL)) return address & 0x1FFFFFFCu;
+     return psx_gpu_packet_key_for(address, mod_gpu_dma_memory_used);
+ }
+ 
+@@ -2375,7 +2420,7 @@ int psx_mod_memory_reset_session(void) {
+     memset(s_rp_mod_bits, 0, sizeof s_rp_mod_bits);
+     memset(mod_memory, 0, sizeof mod_memory);
+     memset(mod_gpu_dma_memory, 0, sizeof mod_gpu_dma_memory);
+-    mod_memory_used = mod_gpu_dma_memory_used = 0;
++    mod_memory_used = mod_gpu_dma_memory_used = seam_arena_used = 0;
+     g_render_pass_mod_pages = 0;
+     return 1;
+ }

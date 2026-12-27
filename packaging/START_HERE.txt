@@ -1,0 +1,40 @@
+MEGA MAN: BATTLE & CHASE REMASTER  v@VERSION@
+Made possible by MrBrentSke
+
+Unofficial, free fan project. Not made or approved by Capcom.
+There is NO game in this download. You need your own copy of the European
+PlayStation disc "Mega Man: Battle & Chase" (SLES-00766) as a .cue + .bin
+or a .chd.
+You do not need a PlayStation BIOS.
+
+HOW TO START
+1. Unzip everything to a normal folder, for example C:\Games.
+   Do not use "Program Files" and do not start it from inside the zip.
+2. Start battlechase.exe.
+   Windows may say "Windows protected your PC", because this free program
+   has no paid certificate. Click "More info", then "Run anyway".
+3. Select your own disc (the .cue or .chd file) and press PLAY.
+4. The first time you choose your look: REMASTER or PLAYSTATION.
+   Change it later with key M, tab IMAGE, "Choose your look".
+5. With REMASTER you then see HD SETUP. Choose "Make HD textures".
+   Your own disc is turned into HD textures, 3D models and sounds.
+   This takes about 15 minutes and 600 MB, and only happens once.
+
+KEYS
+M or F1        debug menu (controller: Select/Back + right stick click)
+V              next color filter          B   wireframe
+L              PBR lighting on / off      N   no-clip during a race
+P              take a photo (folder "fotos")
+Tab            hold to fast-forward
+Alt + Enter    fullscreen
+Cool Stuff     on the title screen: textures, models, sounds, credits
+
+TOO SLOW?
+Menu > IMAGE > Internal resolution: pick a lower number, or turn on
+Automatic resolution.
+
+The game goes straight to the main menu. Want the opening back?
+Menu > GAME > Straight to the main menu: off.
+
+NEW VERSION?
+Unzip it over the old folder. Your saves, settings and HD textures stay.

@@ -1,0 +1,15 @@
+psxrecomp/
+recomp-ui/
+build/
+dist/
+disc/
+saves/
+fotos/
+hd/
+*.mcr
+*.bin
+*.cue
+*.chd
+*.iso
+overlay_captures*.json
+__pycache__/

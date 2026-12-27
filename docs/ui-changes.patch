@@ -1,0 +1,108 @@
+diff --git a/src/common/backends/imgui/launcher_imgui.cpp b/src/common/backends/imgui/launcher_imgui.cpp
+index 8bded39..113c24c 100644
+--- a/src/common/backends/imgui/launcher_imgui.cpp
++++ b/src/common/backends/imgui/launcher_imgui.cpp
+@@ -451,6 +451,8 @@ struct ArtworkGallery {
+ // Optional platform wordmark (SystemProfile.wordmark_image) — rendered in the
+ // header instead of the platform text when the asset is present. Absent => text.
+ LauncherTexture g_wordmark;
++// The port author's mark beside the credit in the footer. Optional.
++LauncherTexture g_maker_logo;
+ // N64 Transfer Pak cartridge art, indexed by host cart_kind: [0] empty/unknown
+ // (gray GB shell), [1] red, [2] blue, [3] yellow, [4] green. Loaded only for a
+ // tpak game; real GB cart PNGs from the legacy launchers (assets/consoles/n64).
+@@ -16353,6 +16355,39 @@ const LauncherPanel kPanelRegistry[] = {
+ // running cursor) so it is pixel-identical on every view and the CTA's glow
+ // always has clearance below the divider — Settings has less body content, and
+ // a cursor-relative footer let the glow ride up into the rule.
++/* "Made possible by <author>", centred in the footer between the controls on
++ * the left and the buttons on the right. Painted on the draw list, so it takes
++ * no focus and adds nothing to the content size. */
++static void draw_maker_credit(const LauncherTheme& th, const ImVec2& origin, float footer_h,
++                              float left, float right) {
++    const char* line = "Made possible by";
++    const char* name = "MrBrentSke";
++    ImDrawList* dl = ImGui::GetWindowDrawList();
++    ImFont* font = ImGui::GetFont();
++    const float size = ImGui::GetFontSize(), big = size * 1.55f;
++    const ImVec2 a = ImGui::CalcTextSize(line);
++    ImVec2 b = ImGui::CalcTextSize(name);
++    b.x *= 1.55f; b.y *= 1.55f;
++    const float gap = px(12.0f), text_w = a.x > b.x ? a.x : b.x;
++    const bool has_logo = g_maker_logo.id && g_maker_logo.w > 0;
++    const float logo = has_logo ? footer_h - px(8.0f) : 0.0f;
++    float w = logo + (has_logo ? gap : 0.0f) + text_w;
++    const float room = right - left - px(32.0f);
++    const bool with_text = w <= room;
++    if (!with_text) { if (!has_logo || logo > room) return; w = logo; }
++    float x = (left + right - w) * 0.5f;
++    const float mid = origin.y + px(1.5f) + (footer_h - px(1.5f)) * 0.5f;
++    if (has_logo) {
++        dl->AddImage(tid(g_maker_logo), ImVec2(x, mid - logo * 0.5f),
++                     ImVec2(x + logo, mid + logo * 0.5f));
++        x += logo + gap;
++    }
++    if (!with_text) return;
++    const float y = mid - (a.y + b.y) * 0.5f;
++    dl->AddText(font, size, ImVec2(x, y), imcol(th.text_muted), line);
++    dl->AddText(font, big, ImVec2(x, y + a.y), IM_COL32(255, 208, 64, 255), name);
++}
++
+ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+     const ImVec2 origin = ImGui::GetCursorScreenPos();
+     const float  fullw  = ImGui::GetContentRegionAvail().x;
+@@ -16370,18 +16405,21 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+     const float cta_y  = band_y + (band_h - play_h) * 0.5f;
+ 
+     const ImVec2 win = ImGui::GetWindowPos();
++    float credit_left = origin.x;
+     if (m->view == LNG_VIEW_DASHBOARD && !is_ps2_host(m)) {
+         if (!s_host_controls || !s_host_controls->hide_skip_launcher) {
+         bool skip = m->s.skip_launcher != 0;
+         ImGui::SetCursorScreenPos(ImVec2(origin.x, cta_y + (play_h - ImGui::GetFrameHeight()) * 0.5f));
+         if (ImGui::Checkbox(ui_text("Skip launcher on boot"), &skip))
+             launcher_model_request_skip_toggle(m);
++        credit_left = ImGui::GetItemRectMax().x;
+         }
+         if (launcher_model_record_replay_available(m)) {
+             ImGui::SameLine(0, px(18.0f));
+             bool rec = m->s.record_replay != 0;
+             if (ImGui::Checkbox(ui_text("Record replay"), &rec))
+                 launcher_model_toggle_record_replay(m);
++            credit_left = ImGui::GetItemRectMax().x;
+             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+                 // Host text is already localised by the host; the default is ours.
+                 const char* host = launcher_model_record_replay_tooltip(m);
+@@ -16395,6 +16433,7 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+             ImVec2(origin.x, cta_y + (play_h - px(34.0f)) * 0.5f));
+         if (ImGui::Button(ui_text("Restore Defaults"), ImVec2(px(150.0f), px(34.0f))))
+             launcher_model_request_restore_defaults(m);
++        credit_left = ImGui::GetItemRectMax().x;
+     }
+     if (m->view == LNG_VIEW_LOBBY) {
+         draw_lobby_footer(m, th, origin, cta_y, play_h, fullw);
+@@ -16624,6 +16663,8 @@ void draw_footer(LauncherModel* m, const LauncherTheme& th, float footer_h) {
+     if (rui_nav_rehome_to_play())
+         ImGui::SetKeyboardFocusHere();
+     float play_x = origin.x + fullw - play_w;
++    /* Same corner on every page: the width of the second button is always kept free. */
++    draw_maker_credit(th, origin, footer_h, credit_left, play_x - px(182.0f));
+     if (m->in_session) {
+         /* Opened from a running game: closing the window resumes it, so
+          * leaving the game needs a button of its own. Netplay cannot start
+@@ -18721,6 +18762,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+             g_wordmark = launcher_texture_load(
+                 asset((std::string("assets/img/") + bprof->wordmark_image).c_str()).c_str());
+     }
++    g_maker_logo = launcher_texture_load(asset("studio/maker_logo_small.png").c_str());
+     // Transfer Pak cartridge art (only a console with accessory ports needs
+     // it): real GB cart PNGs keyed by cart_kind, empty shell at index 0 (see
+     // g_cart / pak_body_transfer).
+@@ -19118,6 +19160,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
+     launcher_texture_free(&g_verdict_none);
+     launcher_texture_free(&g_memcard);
+     launcher_texture_free(&g_wordmark);
++    launcher_texture_free(&g_maker_logo);
+     for (int i = 0; i < 5; ++i) launcher_texture_free(&g_cart[i]);
+     ImGui_ImplOpenGL3_Shutdown();
+     LNG_ImplSDL_Shutdown();
